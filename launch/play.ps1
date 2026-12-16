@@ -41,7 +41,8 @@ param(
     [int]$FrameRate = 40,
     [int]$VramFullPct = 86,
     [switch]$NoVramGiveBack,
-    [switch]$NoColdResidency
+    [switch]$NoColdResidency,
+    [switch]$HardwareRt
 )
 
 $ErrorActionPreference = 'Stop'
@@ -119,10 +120,16 @@ $env:LARP_STREAMLINE_DIR = Join-Path $engine 'streamline'
 $env:LARP_SHADER_REPLACE = Join-Path $engine 'shader-replace'
 $env:LARP_SHADER_OFF = 'adc5c689b0552cc2,89a622617919c92a,a6a6702e5c2a8ba9,b7a81f5b96f4ca93'
 
-# RT / SoftRT strictly off (keeps clean GTX 16xx lighting without RT bugs)
-$env:LARP_SOFT_RT = '0'
-$env:LARP_RT = 'off'
-$env:LARP_DROP_UNBUILT_RT = '0'
+# Proven SoftRT + RDNA1 ambient for GTX 16xx / 4-6 GB (avoids white haze caused by LARP_RT=off)
+if (-not $HardwareRt) {
+    $env:LARP_SOFT_RT = '1'
+    $env:LARP_SOFT_RT_MISS = '1'
+    $env:LARP_RDNA1_AMBIENT = '0.85'
+    $env:LARP_RDNA1_AMBIENT_SHADE = '0.85,0.42'
+    $env:LARP_RDNA1_AMBIENT_REFLECT = '0.80'
+    $env:LARP_RDNA1_AMBIENT_AIR = '1.20'
+    $env:LARP_RDNA1_AMBIENT_ALPHA = '1.0'
+}
 
 if (-not $NoDynLod) { $env:LARP_DYN_LOD = '28,31,0.35,0.50' }
 $env:LARP_STREAM_KEEP_SMALL = "$KeepSmall"

@@ -21,8 +21,9 @@ $args = @(
     "/r:$wpf\PresentationCore.dll",
     "/r:$wpf\WindowsBase.dll",
     '/r:System.Xaml.dll',
-    (Join-Path $src 'Program.cs')
-)
+    '/codepage:65001',
+    "/resource:$(Join-Path $src 'Theme.xaml'),BigAura.Theme.xaml"
+) + (Get-ChildItem -LiteralPath $src -Filter *.cs | ForEach-Object { $_.FullName })
 
 & $csc @args
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
