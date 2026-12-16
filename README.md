@@ -91,7 +91,7 @@
 
 ## 🚀 Быстрый старт (3 шага)
 
-1. **Скачай** готовую сборку из раздела **[Releases](https://github.com/karl-junhky/big-aura/releases)** (`big-aura-v1.0.0-win64.zip`) или через `Code → Download ZIP` / `git clone`, и распакуй в любую папку (например `D:\Games\big-aura`).
+1. **Скачай** готовую сборку из раздела **[Releases](https://github.com/karl-junhky/big-aura/releases)** (актуальный архив `big-aura-v*-win64.zip`) или через `Code → Download ZIP` / `git clone`, и распакуй в любую папку (например `D:\Games\big-aura`).
 2. **Запусти `big-aura.exe`** — фирменный лаунчер сделает всё сам:
    - найдёт папку с игрой (`game_scarlett_master.exe`) и проверит `TrueKeys` (или даст выбрать через кнопку «Обзор»);
    - **сам найдёт сохранения** от старых сборок VODKA / AURA / Kelvaroq / `%LOCALAPPDATA%` и аккуратно перенесёт их с автобэкапом (либо подключит общей папкой);
