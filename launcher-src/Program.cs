@@ -92,7 +92,9 @@ namespace BigAuraLauncher
         private int _selectedSaveIndex = 0;
         private bool _isBusy;
         private bool _scanningSaves;
+        private bool _rescanSavesRequested;
         private bool _detectingGame;
+        private readonly List<SaveCandidate> _manualSaves = new List<SaveCandidate>();
 
         public MainWindow(bool setup)
         {
@@ -609,17 +611,87 @@ namespace BigAuraLauncher
 
         private void RefreshSavesAsync()
         {
-            if (_scanningSaves) return;
+            if (_scanningSaves)
+            {
+                _rescanSavesRequested = true;
+                return;
+            }
             _scanningSaves = true;
+            _rescanSavesRequested = false;
             OnSavesScanStateChanged();
             Task.Run(() => FindAllSaveCandidates()).ContinueWith(t => Dispatcher.BeginInvoke(new Action(() =>
             {
                 _scanningSaves = false;
-                _foundSaves = t.Result ?? new List<SaveCandidate>();
+                var scanned = t.Result ?? new List<SaveCandidate>();
+                var combined = new List<SaveCandidate>();
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                string activeNorm = NormalizePath(Path.Combine(_dataDir, "7952987A", "saves"));
+                foreach (SaveCandidate m in _manualSaves)
+                {
+                    string n = NormalizePath(m.SavesDir);
+                    if (n != activeNorm && seen.Add(n)) combined.Add(m);
+                }
+                foreach (SaveCandidate s in scanned)
+                {
+                    string n = NormalizePath(s.SavesDir);
+                    if (n != activeNorm && seen.Add(n)) combined.Add(s);
+                }
+                _foundSaves = combined;
                 _selectedSaveIndex = _foundSaves.Count > 0 ? 0 : -1;
                 OnSavesScanStateChanged();
                 RebuildSavesLists();
+                if (_rescanSavesRequested)
+                {
+                    _rescanSavesRequested = false;
+                    RefreshSavesAsync();
+                }
             })));
+        }
+
+        private static readonly HashSet<string> SkipScanNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "windows", "program files", "program files (x86)", "programdata", "$recycle.bin",
+            "system volume information", "recovery", "perflogs", "msocache", ".git", "node_modules",
+            "shader-replace", "dlss", "dlss-int8", "fsr", "xess", "streamline", "save-backups", "logs"
+        };
+
+        private static bool ShouldSkipDir(string path)
+        {
+            string name = Path.GetFileName(path);
+            if (string.IsNullOrEmpty(name)) return true;
+            if (name.StartsWith("$") || name.StartsWith(".")) return true;
+            if (SkipScanNames.Contains(name)) return true;
+            if (name.StartsWith("cache", StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        private static void AddSubtreeRoots(List<Tuple<string, string>> roots, string baseDir, string labelPrefix, int depth)
+        {
+            if (string.IsNullOrEmpty(baseDir) || !Directory.Exists(baseDir)) return;
+            roots.Add(Tuple.Create(labelPrefix, baseDir));
+            if (depth <= 0) return;
+            try
+            {
+                foreach (string sub in Directory.GetDirectories(baseDir))
+                {
+                    if (ShouldSkipDir(sub)) continue;
+                    string subLabel = labelPrefix + " / " + Path.GetFileName(sub);
+                    roots.Add(Tuple.Create(subLabel, sub));
+                    if (depth >= 2)
+                    {
+                        try
+                        {
+                            foreach (string sub2 in Directory.GetDirectories(sub))
+                            {
+                                if (ShouldSkipDir(sub2)) continue;
+                                roots.Add(Tuple.Create(Path.GetFileName(sub) + " / " + Path.GetFileName(sub2), sub2));
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
         }
 
         private List<SaveCandidate> FindAllSaveCandidates()
@@ -628,76 +700,232 @@ namespace BigAuraLauncher
             try
             {
                 var roots = new List<Tuple<string, string>>();
-                string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-                if (!string.IsNullOrEmpty(localApp))
+
+                // 1. Around game folder (_gameDir, parent, grandparent — catches ports unpacked inside/beside Game)
+                if (!string.IsNullOrEmpty(_gameDir) && Directory.Exists(_gameDir))
                 {
-                    roots.Add(Tuple.Create("VODKA / LARP (AppData)", Path.Combine(localApp, "larp", "data")));
-                    roots.Add(Tuple.Create("VODKA (AppData)", Path.Combine(localApp, "vodka", "data")));
-                    roots.Add(Tuple.Create("AURA (AppData)", Path.Combine(localApp, "aura", "data")));
-                    roots.Add(Tuple.Create("Kelvaroq (AppData)", Path.Combine(localApp, "kelvaroq", "data")));
-                }
-                if (!string.IsNullOrEmpty(_gameDir))
-                {
-                    roots.Add(Tuple.Create("Папка игры", Path.Combine(_gameDir, "data")));
+                    AddSubtreeRoots(roots, _gameDir, "Папка игры", 2);
                     DirectoryInfo gp = Directory.GetParent(_gameDir);
-                    if (gp != null) roots.Add(Tuple.Create("Рядом с игрой", Path.Combine(gp.FullName, "data")));
-                }
-                DirectoryInfo parent = Directory.GetParent(_rootDir);
-                if (parent != null)
-                {
-                    try
+                    if (gp != null)
                     {
-                        foreach (string sub in Directory.GetDirectories(parent.FullName))
-                        {
-                            if (string.Equals(sub, _rootDir, StringComparison.OrdinalIgnoreCase)) continue;
-                            roots.Add(Tuple.Create("Сборка " + Path.GetFileName(sub), Path.Combine(sub, "data")));
-                        }
-                    }
-                    catch { }
-                }
-                foreach (string drv in new[] { "C:", "D:", "E:", "F:" })
-                {
-                    try { if (!Directory.Exists(drv + "\\")) continue; } catch { continue; }
-                    foreach (string folder in new[] { "Games", "AURA", "VODKA", "Kelvaroq" })
-                    {
-                        string baseDir = Path.Combine(drv + "\\", folder);
-                        if (!Directory.Exists(baseDir)) continue;
-                        roots.Add(Tuple.Create(folder + " (" + drv + ")", Path.Combine(baseDir, "data")));
-                        try
-                        {
-                            foreach (string sub in Directory.GetDirectories(baseDir))
-                                roots.Add(Tuple.Create(Path.GetFileName(sub) + " (" + drv + ")", Path.Combine(sub, "data")));
-                        }
-                        catch { }
+                        AddSubtreeRoots(roots, gp.FullName, "Рядом с игрой", 2);
+                        DirectoryInfo ggp = gp.Parent;
+                        if (ggp != null && ggp.Parent != null) AddSubtreeRoots(roots, ggp.FullName, "Папка игры (верх.)", 1);
                     }
                 }
 
-                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                string currentSavesDir = NormalizePath(Path.Combine(_dataDir, "7952987A", "saves"));
-                foreach (var item in roots)
+                // 2. Siblings of big-aura folder
+                DirectoryInfo launcherParent = Directory.GetParent(_rootDir);
+                if (launcherParent != null)
                 {
                     try
                     {
-                        string savesDir = Path.Combine(item.Item2, "7952987A", "saves");
-                        if (!Directory.Exists(savesDir)) continue;
-                        string norm = NormalizePath(savesDir);
-                        if (norm == currentSavesDir || !seen.Add(norm)) continue;
-                        int filesCount = CountSaveFiles(savesDir);
-                        if (filesCount == 0) continue;
-                        results.Add(new SaveCandidate
+                        foreach (string sub in Directory.GetDirectories(launcherParent.FullName))
                         {
-                            SourceName = item.Item1,
-                            DataRootDir = Path.GetFullPath(item.Item2),
-                            SavesDir = savesDir,
-                            SlotCount = filesCount,
-                            LastWrite = GetNewestWriteTime(savesDir)
-                        });
+                            if (string.Equals(sub, _rootDir, StringComparison.OrdinalIgnoreCase)) continue;
+                            if (ShouldSkipDir(sub)) continue;
+                            AddSubtreeRoots(roots, sub, "Сборка " + Path.GetFileName(sub), 1);
+                        }
                     }
                     catch { }
+                }
+
+                // 3. AppData (Local & Roaming) — VODKA/AURA/Kelvaroq/LarpCity/GTA ports
+                string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (!string.IsNullOrEmpty(localApp) && Directory.Exists(localApp))
+                {
+                    roots.Add(Tuple.Create("VODKA / LARP (AppData)", Path.Combine(localApp, "larp")));
+                    roots.Add(Tuple.Create("VODKA (AppData)", Path.Combine(localApp, "vodka")));
+                    roots.Add(Tuple.Create("AURA (AppData)", Path.Combine(localApp, "aura")));
+                    roots.Add(Tuple.Create("Kelvaroq (AppData)", Path.Combine(localApp, "kelvaroq")));
+                    try
+                    {
+                        foreach (string sub in Directory.GetDirectories(localApp))
+                        {
+                            string n = Path.GetFileName(sub).ToLowerInvariant();
+                            if (n.Contains("larp") || n.Contains("aura") || n.Contains("vodka") ||
+                                n.Contains("kelvaroq") || n.Contains("americas") || n.Contains("gta") ||
+                                n.Contains("pivo") || n.Contains("xenia") || n.Contains("scarlett"))
+                            {
+                                AddSubtreeRoots(roots, sub, Path.GetFileName(sub) + " (AppData)", 2);
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                string roamApp = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                if (!string.IsNullOrEmpty(roamApp) && Directory.Exists(roamApp))
+                {
+                    try
+                    {
+                        foreach (string sub in Directory.GetDirectories(roamApp))
+                        {
+                            string n = Path.GetFileName(sub).ToLowerInvariant();
+                            if (n.Contains("larp") || n.Contains("aura") || n.Contains("vodka") ||
+                                n.Contains("kelvaroq") || n.Contains("gta") || n.Contains("xenia"))
+                            {
+                                AddSubtreeRoots(roots, sub, Path.GetFileName(sub) + " (Roaming)", 1);
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
+                // 4. User folders (Desktop, Downloads, Documents, Saved Games — where first ports are commonly unpacked)
+                string userProf = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                var userFolders = new[]
+                {
+                    Tuple.Create("Рабочий стол", Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)),
+                    Tuple.Create("Загрузки", string.IsNullOrEmpty(userProf) ? "" : Path.Combine(userProf, "Downloads")),
+                    Tuple.Create("Документы", Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)),
+                    Tuple.Create("Сохранённые игры", string.IsNullOrEmpty(userProf) ? "" : Path.Combine(userProf, "Saved Games"))
+                };
+                foreach (var uf in userFolders)
+                {
+                    AddSubtreeRoots(roots, uf.Item2, uf.Item1, 2);
+                }
+
+                // 5. All fixed drive roots (depth 2, skipping Windows/Program Files)
+                try
+                {
+                    foreach (DriveInfo di in DriveInfo.GetDrives())
+                    {
+                        if (di.DriveType != DriveType.Fixed || !di.IsReady) continue;
+                        AddSubtreeRoots(roots, di.RootDirectory.FullName, "Диск " + di.Name.TrimEnd('\\'), 2);
+                    }
+                }
+                catch { }
+
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                string currentSavesNorm = NormalizePath(Path.Combine(_dataDir, "7952987A", "saves"));
+                string selfRootNorm = NormalizePath(_rootDir);
+
+                foreach (var item in roots)
+                {
+                    string basePath = item.Item2;
+                    if (string.IsNullOrEmpty(basePath)) continue;
+                    string baseNorm = NormalizePath(basePath);
+                    if (baseNorm == selfRootNorm || baseNorm.StartsWith(selfRootNorm + "\\", StringComparison.OrdinalIgnoreCase)) continue;
+
+                    TryCollectCandidate(item.Item1, basePath, seen, currentSavesNorm, results, false);
                 }
             }
             catch { }
             return results.OrderByDescending(x => x.LastWrite).ThenByDescending(x => x.SlotCount).ToList();
+        }
+
+        private static bool TryCollectCandidate(string label, string candidateDir, HashSet<string> seen, string currentSavesNorm, List<SaveCandidate> results, bool allowDirectSaves)
+        {
+            if (string.IsNullOrEmpty(candidateDir) || !Directory.Exists(candidateDir)) return false;
+
+            // Layout A: <dir>\data\7952987A\saves (standard portable build / game folder)
+            // Layout B: <dir>\7952987A\saves (when <dir> is already a `data` folder or title container)
+            // Layout C: <dir>\saves (when <dir> is `7952987A`)
+            // Layout D: <dir> itself when manually picked and looks like a saves tree (SARC* or 0009*)
+            var layouts = new List<Tuple<string, string>>();
+            string dataSub = Path.Combine(candidateDir, "data");
+            layouts.Add(Tuple.Create(dataSub, Path.Combine(dataSub, "7952987A", "saves")));
+            layouts.Add(Tuple.Create(candidateDir, Path.Combine(candidateDir, "7952987A", "saves")));
+            string dirName = Path.GetFileName(candidateDir.TrimEnd('\\'));
+            if (string.Equals(dirName, "7952987A", StringComparison.OrdinalIgnoreCase))
+            {
+                DirectoryInfo dp = Directory.GetParent(candidateDir);
+                layouts.Add(Tuple.Create(dp != null ? dp.FullName : candidateDir, Path.Combine(candidateDir, "saves")));
+            }
+            if (allowDirectSaves)
+            {
+                if (string.Equals(dirName, "saves", StringComparison.OrdinalIgnoreCase))
+                {
+                    DirectoryInfo tp = Directory.GetParent(candidateDir);
+                    DirectoryInfo dp = tp != null ? tp.Parent : null;
+                    string dataRoot = (tp != null && string.Equals(tp.Name, "7952987A", StringComparison.OrdinalIgnoreCase) && dp != null) ? dp.FullName : candidateDir;
+                    layouts.Add(Tuple.Create(dataRoot, candidateDir));
+                }
+                else
+                {
+                    layouts.Add(Tuple.Create(candidateDir, Path.Combine(candidateDir, "saves")));
+                    layouts.Add(Tuple.Create(candidateDir, candidateDir));
+                }
+            }
+
+            foreach (var lay in layouts)
+            {
+                try
+                {
+                    string savesDir = lay.Item2;
+                    if (!Directory.Exists(savesDir)) continue;
+                    string norm = NormalizePath(savesDir);
+                    if (norm == currentSavesNorm || !seen.Add(norm)) continue;
+                    if (allowDirectSaves && norm == NormalizePath(candidateDir) && !LooksLikeSaveTree(savesDir)) continue;
+                    int filesCount = CountSaveFiles(savesDir);
+                    if (filesCount == 0) continue;
+                    results.Add(new SaveCandidate
+                    {
+                        SourceName = label,
+                        DataRootDir = Path.GetFullPath(lay.Item1),
+                        SavesDir = Path.GetFullPath(savesDir),
+                        SlotCount = filesCount,
+                        LastWrite = GetNewestWriteTime(savesDir)
+                    });
+                    return true;
+                }
+                catch { }
+            }
+            return false;
+        }
+
+        private static bool LooksLikeSaveTree(string dir)
+        {
+            try
+            {
+                foreach (string sub in Directory.GetDirectories(dir))
+                {
+                    string n = Path.GetFileName(sub);
+                    if (n.StartsWith("0009", StringComparison.OrdinalIgnoreCase) ||
+                        n.StartsWith("SARC", StringComparison.OrdinalIgnoreCase)) return true;
+                }
+                return Directory.GetDirectories(dir, "SARC*", SearchOption.AllDirectories).Length > 0;
+            }
+            catch { return false; }
+        }
+
+        private void PickManualSavesFolder()
+        {
+            string picked = FolderPicker.Pick(this, "Выберите папку старой сборки, data, 7952987A или saves (или папку с игрой)", _gameDir);
+            if (string.IsNullOrEmpty(picked)) return;
+            var temp = new List<SaveCandidate>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string currentNorm = NormalizePath(Path.Combine(_dataDir, "7952987A", "saves"));
+            if (!TryCollectCandidate("Выбрано: " + Path.GetFileName(picked), picked, seen, currentNorm, temp, true))
+            {
+                // Search 1 level deeper inside the picked folder just in case
+                try
+                {
+                    foreach (string sub in Directory.GetDirectories(picked))
+                    {
+                        if (TryCollectCandidate("Выбрано: " + Path.GetFileName(sub), sub, seen, currentNorm, temp, false))
+                            break;
+                    }
+                }
+                catch { }
+            }
+
+            if (temp.Count == 0)
+            {
+                ShowDialog("Сейвы не найдены",
+                    "В выбранной папке не обнаружены файлы сохранений (7952987A\\saves или SARC*).\n\nПопробуйте выбрать папку старой сборки целиком или папку data внутри неё.",
+                    Glyph.Warning, T.Warn, "Закрыть", null);
+                return;
+            }
+
+            SaveCandidate found = temp[0];
+            _manualSaves.RemoveAll(m => NormalizePath(m.SavesDir) == NormalizePath(found.SavesDir));
+            _manualSaves.Insert(0, found);
+            _foundSaves.RemoveAll(m => NormalizePath(m.SavesDir) == NormalizePath(found.SavesDir));
+            _foundSaves.Insert(0, found);
+            _selectedSaveIndex = 0;
+            RebuildSavesLists();
+            Toast(Glyph.Check, "Найдены сейвы: " + found.SourceName, T.Accent);
         }
 
         private static string NormalizePath(string p)

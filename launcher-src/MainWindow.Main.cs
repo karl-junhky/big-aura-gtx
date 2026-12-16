@@ -589,6 +589,10 @@ namespace BigAuraLauncher
             var shr = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
             _savesSpinner = new Spinner(16, T.Accent) { Margin = new Thickness(0, 0, 10, 0) };
             shr.Children.Add(_savesSpinner);
+            var pick = Ui.Button("Btn.Ghost", Glyph.Folder, "Указать папку…");
+            pick.Margin = new Thickness(0, 0, 6, 0);
+            pick.Click += delegate { PickManualSavesFolder(); };
+            shr.Children.Add(pick);
             var rescan = Ui.Button("Btn.Ghost", Glyph.Refresh, "Обновить");
             rescan.Click += delegate { RefreshSavesAsync(); };
             shr.Children.Add(rescan);
