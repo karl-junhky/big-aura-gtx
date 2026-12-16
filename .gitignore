@@ -1,0 +1,15 @@
+logs/
+cache/
+save-backups/
+data/
+mods/
+game-dir.txt
+data-dir.txt
+cache-dir.txt
+mods-dir.txt
+PLAY.cmd
+engine/imgui.ini
+engine/*.log
+presets/*.bak
+*.log
+*.err
