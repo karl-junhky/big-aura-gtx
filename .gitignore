@@ -7,6 +7,7 @@ game-dir.txt
 data-dir.txt
 cache-dir.txt
 mods-dir.txt
+launcher-config.ini
 PLAY.cmd
 engine/imgui.ini
 engine/*.log
