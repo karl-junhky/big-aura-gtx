@@ -16,6 +16,8 @@ $args = @(
     '/r:System.Core.dll',
     '/r:System.Management.dll',
     '/r:System.Windows.Forms.dll',
+    '/r:System.Web.Extensions.dll',
+    '/r:System.IO.Compression.FileSystem.dll',
     '/r:Microsoft.CSharp.dll',
     "/r:$wpf\PresentationFramework.dll",
     "/r:$wpf\PresentationCore.dll",

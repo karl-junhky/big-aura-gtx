@@ -3,11 +3,14 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Management;
+using System.Net;
 using System.Reflection;
 using System.Text;
 using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Markup;
@@ -45,6 +48,18 @@ namespace BigAuraLauncher
         public string TipText;
     }
 
+    public class UpdateInfo
+    {
+        public string TagName;
+        public Version ParsedVersion;
+        public string Notes;
+        public string HtmlUrl;
+        public string ZipUrl;
+        public string ZipName;
+        public long ZipSize;
+        public string ExeUrl;
+    }
+
     public class SaveCandidate
     {
         public string SourceName;
@@ -60,9 +75,10 @@ namespace BigAuraLauncher
     /// </summary>
     public partial class MainWindow : Window
     {
-        public const string Version = "1.1.0";
+        public const string Version = "1.0.3";
         private const string DonateUrl = "https://www.donationalerts.com/r/shhriff";
         private const string ReleasesUrl = "https://github.com/karl-junhky/big-aura/releases";
+        private const string LatestReleaseApiUrl = "https://api.github.com/repos/karl-junhky/big-aura/releases/latest";
 
         private readonly string _rootDir;
         private readonly string _engineDir;
@@ -95,6 +111,10 @@ namespace BigAuraLauncher
         private bool _rescanSavesRequested;
         private bool _detectingGame;
         private readonly List<SaveCandidate> _manualSaves = new List<SaveCandidate>();
+        private string _dismissedUpdateTag = "";
+        private UpdateInfo _availableUpdate;
+        private bool _checkingUpdate;
+        private bool _updating;
 
         public MainWindow(bool setup)
         {
@@ -122,6 +142,7 @@ namespace BigAuraLauncher
 
             if (string.IsNullOrEmpty(_gameDir)) DetectGameAsync();
             else { RefreshGameStatus(); RefreshSavesAsync(); }
+            CheckForUpdatesAsync(false);
         }
 
         private string ResolveRootDir()
@@ -500,6 +521,7 @@ namespace BigAuraLauncher
                     else if (k == "keep_settings") _keepSettings = v == "1";
                     else if (k == "detailed_logs") _detailedLogs = v == "1";
                     else if (k == "auto_pull_saves") _autoPullSaves = v != "0";
+                    else if (k == "dismissed_update") _dismissedUpdateTag = v;
                 }
             }
             catch { }
@@ -513,6 +535,8 @@ namespace BigAuraLauncher
             sb.AppendLine("keep_settings = " + (_keepSettings ? "1" : "0"));
             sb.AppendLine("detailed_logs = " + (_detailedLogs ? "1" : "0"));
             sb.AppendLine("auto_pull_saves = " + (_autoPullSaves ? "1" : "0"));
+            if (!string.IsNullOrEmpty(_dismissedUpdateTag))
+                sb.AppendLine("dismissed_update = " + _dismissedUpdateTag);
             try { File.WriteAllText(_configIniPath, sb.ToString(), Encoding.UTF8); } catch { }
         }
 
@@ -1428,6 +1452,278 @@ namespace BigAuraLauncher
                 Anim.Out_(toast, 24, 0, 260, () => _toastHost.Children.Remove(toast));
             };
             timer.Start();
+        }
+
+        // ===================== UPDATES (GITHUB RELEASES) =====================
+
+        private static Version TryParseSemVer(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            string s = raw.Trim();
+            if (s.StartsWith("v", StringComparison.OrdinalIgnoreCase)) s = s.Substring(1);
+            int dash = s.IndexOf('-');
+            if (dash > 0) s = s.Substring(0, dash);
+            Version v;
+            return System.Version.TryParse(s, out v) ? v : null;
+        }
+
+        private void CheckForUpdatesAsync(bool manual)
+        {
+            if (_checkingUpdate || _updating) return;
+            _checkingUpdate = true;
+            if (manual) Toast(Glyph.Refresh, "Проверяем обновления на GitHub…", T.Info);
+
+            Task.Run(() => FetchLatestRelease()).ContinueWith(t => Dispatcher.BeginInvoke(new Action(() =>
+            {
+                _checkingUpdate = false;
+                UpdateInfo found = null;
+                try { found = t.Result; } catch { }
+
+                if (found == null)
+                {
+                    if (manual) Toast(Glyph.Warning, "Не удалось проверить обновления (проверьте интернет)", T.Warn);
+                    return;
+                }
+
+                Version current = TryParseSemVer(Version) ?? new Version(1, 0, 0);
+                if (found.ParsedVersion != null && found.ParsedVersion > current &&
+                    (!string.IsNullOrEmpty(found.ZipUrl) || !string.IsNullOrEmpty(found.ExeUrl)))
+                {
+                    _availableUpdate = found;
+                    if (manual && string.Equals(_dismissedUpdateTag, found.TagName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _dismissedUpdateTag = "";
+                        SaveLauncherConfig();
+                    }
+                    OnUpdateAvailableChanged(manual);
+                }
+                else
+                {
+                    _availableUpdate = null;
+                    OnUpdateAvailableChanged(false);
+                    if (manual) Toast(Glyph.Check, "У вас актуальная версия (v" + Version + ")", T.Accent);
+                }
+            })));
+        }
+
+        private static UpdateInfo FetchLatestRelease()
+        {
+            try
+            {
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+                var req = (HttpWebRequest)WebRequest.Create(LatestReleaseApiUrl);
+                req.Method = "GET";
+                req.UserAgent = "big-aura-launcher/" + Version;
+                req.Accept = "application/vnd.github+json";
+                req.Timeout = 7000;
+                req.ReadWriteTimeout = 7000;
+
+                string json;
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    json = sr.ReadToEnd();
+                }
+
+                var ser = new JavaScriptSerializer();
+                var root = ser.DeserializeObject(json) as Dictionary<string, object>;
+                if (root == null) return null;
+
+                object tagObj, htmlObj, bodyObj, assetsObj;
+                string tag = root.TryGetValue("tag_name", out tagObj) ? Convert.ToString(tagObj) : "";
+                Version parsed = TryParseSemVer(tag);
+                if (parsed == null) return null;
+
+                var info = new UpdateInfo
+                {
+                    TagName = tag,
+                    ParsedVersion = parsed,
+                    HtmlUrl = root.TryGetValue("html_url", out htmlObj) ? Convert.ToString(htmlObj) : ReleasesUrl,
+                    Notes = root.TryGetValue("body", out bodyObj) ? Convert.ToString(bodyObj) : ""
+                };
+
+                var assets = root.TryGetValue("assets", out assetsObj) ? assetsObj as object[] : null;
+                if (assets != null)
+                {
+                    foreach (object item in assets)
+                    {
+                        var map = item as Dictionary<string, object>;
+                        if (map == null) continue;
+                        object nameObj, urlObj, sizeObj;
+                        string name = map.TryGetValue("name", out nameObj) ? Convert.ToString(nameObj) : "";
+                        string url = map.TryGetValue("browser_download_url", out urlObj) ? Convert.ToString(urlObj) : "";
+                        long size = 0;
+                        if (map.TryGetValue("size", out sizeObj) && sizeObj != null) long.TryParse(Convert.ToString(sizeObj), out size);
+
+                        if (name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(info.ZipUrl))
+                        {
+                            info.ZipName = name;
+                            info.ZipUrl = url;
+                            info.ZipSize = size;
+                        }
+                        else if (string.Equals(name, "big-aura.exe", StringComparison.OrdinalIgnoreCase))
+                        {
+                            info.ExeUrl = url;
+                        }
+                    }
+                }
+                return info;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private void DismissUpdateBanner(bool neverShowThisVersion)
+        {
+            if (neverShowThisVersion && _availableUpdate != null)
+            {
+                _dismissedUpdateTag = _availableUpdate.TagName;
+                SaveLauncherConfig();
+                Toast(Glyph.Info, "Уведомление для " + _availableUpdate.TagName + " скрыто (иконка загрузки осталась слева)", T.Muted);
+            }
+            if (_updateBanner != null) _updateBanner.Visibility = Visibility.Collapsed;
+        }
+
+        private void PromptOrDownloadUpdate()
+        {
+            if (_availableUpdate == null || _updating) return;
+            if (_isBusy)
+            {
+                ShowDialog("Игра запущена", "Сначала закройте игру, а потом запускайте обновление.", Glyph.Warning, T.Warn, "Понятно", null);
+                return;
+            }
+            string sizeNote = _availableUpdate.ZipSize > 0
+                ? string.Format(CultureInfo.InvariantCulture, " (~{0:0.0} МБ)", _availableUpdate.ZipSize / (1024.0 * 1024.0))
+                : "";
+            string msg = string.Format(
+                "Доступна новая версия {0} (у вас v{1}).\n\nСкачать и установить обновление{2}?\nВаши сохранения, кэш шейдеров и настройки сохранятся.",
+                _availableUpdate.TagName, Version, sizeNote);
+            if (ShowDialog("Обновление big-aura", msg, Glyph.Refresh, T.Accent, "Скачать и обновить", "Отмена"))
+            {
+                DownloadAndApplyUpdate(_availableUpdate);
+            }
+        }
+
+        private void DownloadAndApplyUpdate(UpdateInfo upd)
+        {
+            if (upd == null || _updating || _isBusy) return;
+            bool useZip = !string.IsNullOrEmpty(upd.ZipUrl);
+            string url = useZip ? upd.ZipUrl : upd.ExeUrl;
+            if (string.IsNullOrEmpty(url)) { OpenUrl(upd.HtmlUrl); return; }
+
+            _updating = true;
+            if (_playBtn != null) _playBtn.IsEnabled = false;
+            if (_prepBtn != null) _prepBtn.IsEnabled = false;
+            if (_updateDownloadBtn != null) _updateDownloadBtn.IsEnabled = false;
+            if (_updateBanner != null) _updateBanner.IsEnabled = false;
+            SetStatus("Скачивание обновления " + upd.TagName + "… 0%", StatusKind.Busy);
+
+            string tempRoot = Path.Combine(Path.GetTempPath(), "big-aura-upd-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            Directory.CreateDirectory(tempRoot);
+            string downloadPath = Path.Combine(tempRoot, useZip ? (upd.ZipName ?? "update.zip") : "big-aura.exe");
+
+            Task.Run(() =>
+            {
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+                int lastPct = -1;
+                using (var wc = new WebClient())
+                {
+                    wc.Headers.Add("User-Agent", "big-aura-launcher/" + Version);
+                    wc.DownloadProgressChanged += (s, ev) =>
+                    {
+                        if (ev.ProgressPercentage != lastPct)
+                        {
+                            lastPct = ev.ProgressPercentage;
+                            double mb = ev.BytesReceived / (1024.0 * 1024.0);
+                            double tot = ev.TotalBytesToReceive > 0 ? ev.TotalBytesToReceive / (1024.0 * 1024.0) : 0;
+                            string msg = tot > 0
+                                ? string.Format(CultureInfo.InvariantCulture, "Скачивание {0}: {1}% ({2:0.1} / {3:0.1} МБ)", upd.TagName, lastPct, mb, tot)
+                                : string.Format(CultureInfo.InvariantCulture, "Скачивание {0}: {1:0.1} МБ", upd.TagName, mb);
+                            Dispatcher.BeginInvoke(new Action(() => SetStatus(msg, StatusKind.Busy)));
+                        }
+                    };
+                    wc.DownloadFileTaskAsync(new Uri(url), downloadPath).Wait();
+                }
+
+                string cmdPath = Path.Combine(tempRoot, "apply.cmd");
+                string selfExe = Process.GetCurrentProcess().MainModule.FileName;
+
+                if (useZip)
+                {
+                    Dispatcher.BeginInvoke(new Action(() => SetStatus("Распаковка обновления " + upd.TagName + "…", StatusKind.Busy)));
+                    string unpackDir = Path.Combine(tempRoot, "unpack");
+                    ZipFile.ExtractToDirectory(downloadPath, unpackDir);
+
+                    string sourceDir = unpackDir;
+                    string[] topDirs = Directory.GetDirectories(unpackDir);
+                    if (topDirs.Length == 1 && Directory.GetFiles(unpackDir).Length == 0)
+                        sourceDir = topDirs[0];
+
+                    foreach (string keepDir in new[] { "data", "cache", "mods", "logs", "save-backups" })
+                    {
+                        string p = Path.Combine(sourceDir, keepDir);
+                        if (Directory.Exists(p)) Directory.Delete(p, true);
+                    }
+                    foreach (string keepFile in new[] { "game-dir.txt", "data-dir.txt", "cache-dir.txt", "mods-dir.txt", "launcher-config.ini", "PLAY.cmd" })
+                    {
+                        string p = Path.Combine(sourceDir, keepFile);
+                        if (File.Exists(p)) File.Delete(p);
+                    }
+
+                    string script = string.Join("\r\n", new[]
+                    {
+                        "@echo off",
+                        "chcp 65001 >nul",
+                        "ping 127.0.0.1 -n 3 >nul",
+                        string.Format("robocopy \"{0}\" \"{1}\" /E /IS /IT /R:5 /W:1 >nul", sourceDir.TrimEnd('\\'), _rootDir.TrimEnd('\\')),
+                        string.Format("start \"\" \"{0}\"", selfExe),
+                        string.Format("rd /s /q \"{0}\" >nul 2>&1", tempRoot)
+                    });
+                    File.WriteAllText(cmdPath, script, new UTF8Encoding(false));
+                }
+                else
+                {
+                    string script = string.Join("\r\n", new[]
+                    {
+                        "@echo off",
+                        "chcp 65001 >nul",
+                        "ping 127.0.0.1 -n 3 >nul",
+                        string.Format("move /y \"{0}\" \"{1}\" >nul", downloadPath, selfExe),
+                        string.Format("start \"\" \"{0}\"", selfExe),
+                        string.Format("rd /s /q \"{0}\" >nul 2>&1", tempRoot)
+                    });
+                    File.WriteAllText(cmdPath, script, new UTF8Encoding(false));
+                }
+                return cmdPath;
+            }).ContinueWith(t => Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (t.IsFaulted || t.Exception != null)
+                {
+                    _updating = false;
+                    if (_playBtn != null) _playBtn.IsEnabled = true;
+                    if (_prepBtn != null) _prepBtn.IsEnabled = true;
+                    if (_updateDownloadBtn != null) _updateDownloadBtn.IsEnabled = true;
+                    if (_updateBanner != null) _updateBanner.IsEnabled = true;
+                    SetStatus("Ошибка загрузки обновления.", StatusKind.Warn);
+                    string err = t.Exception != null && t.Exception.InnerException != null ? t.Exception.InnerException.Message : "Сбой сети";
+                    if (ShowDialog("Не удалось скачать обновление", err + "\n\nОткрыть страницу релизов на GitHub?", Glyph.Error, T.Danger, "Открыть GitHub", "Закрыть"))
+                        OpenUrl(upd.HtmlUrl);
+                    return;
+                }
+
+                string cmd = t.Result;
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    Arguments = "/c \"" + cmd + "\"",
+                    WindowStyle = ProcessWindowStyle.Hidden,
+                    CreateNoWindow = true,
+                    UseShellExecute = true
+                });
+                Application.Current.Shutdown();
+            })));
         }
 
         // ===================== ENTRY =====================

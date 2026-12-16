@@ -66,6 +66,11 @@ namespace BigAuraLauncher
         private static readonly int[] FpsValues = { 30, 40, 60, 0 };
         private CheckBox _keepSwitch, _logsSwitch;
 
+        // updates
+        private Button _updateDownloadBtn;
+        private Border _updateBanner;
+        private TextBlock _updateBannerTitle, _updateBannerSub;
+
         // footer
         private SolidColorBrush _statusDot;
         private TextBlock _statusText;
@@ -86,6 +91,7 @@ namespace BigAuraLauncher
             RefreshGameStatus();
             RebuildSavesLists();
             ApplyHeroImages();
+            OnUpdateAvailableChanged(false);
             if (first || animate) PlayEntrance();
             UpdateAmbientAnimations();
         }
@@ -119,6 +125,12 @@ namespace BigAuraLauncher
             donate.Click += delegate { OpenUrl(DonateUrl); };
             DockPanel.SetDock(donate, Dock.Bottom);
             side.Children.Add(donate);
+
+            _updateDownloadBtn = BuildGreenSvgDownloadButton();
+            _updateDownloadBtn.Visibility = Visibility.Collapsed;
+            _updateDownloadBtn.Click += delegate { PromptOrDownloadUpdate(); };
+            DockPanel.SetDock(_updateDownloadBtn, Dock.Bottom);
+            side.Children.Add(_updateDownloadBtn);
 
             var navStack = new StackPanel();
             AddNav(navStack, Glyph.Play, "Играть");
@@ -198,6 +210,8 @@ namespace BigAuraLauncher
         private UIElement BuildHomePage()
         {
             var st = new StackPanel { Margin = new Thickness(0, 4, 8, 24) };
+            _updateBanner = BuildUpdateBanner();
+            st.Children.Add(_updateBanner);
             st.Children.Add(BuildHero());
 
             var head = new Grid { Margin = new Thickness(0, 26, 0, 14) };
@@ -859,6 +873,7 @@ namespace BigAuraLauncher
             tool(Glyph.Save, "Папка сейвов", () => OpenFolder(Path.Combine(_dataDir, "7952987A", "saves")));
             tool(Glyph.FolderOpen, "Папка сборки", () => OpenFolder(_rootDir));
             tool(Glyph.Wand, "Мастер установки", () => ShowSetup(true));
+            tool(Glyph.Refresh, "Проверить обновления", () => CheckForUpdatesAsync(true));
             tl.Children.Add(wrap);
             var tlCard = Ui.Card(tl, new Thickness(20, 18, 20, 10));
             tlCard.Margin = new Thickness(0, 14, 0, 0);
@@ -970,6 +985,172 @@ namespace BigAuraLauncher
             Grid.SetColumn(lt, 1);
             left.Children.Add(lt);
             g.Children.Add(left);
+            return BuildFooterRest(g);
+        }
+
+        private static System.Windows.Shapes.Path CreateSvgDownloadGlyph(double size, Color color)
+        {
+            var p = new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse("M12 3V15M12 15L7 10M12 15L17 10M4 17V19C4 20.1 4.9 21 6 21H18C19.1 21 20 20.1 20 19V17"),
+                Stroke = T.B(color),
+                StrokeThickness = 2.1,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round,
+                Width = size,
+                Height = size,
+                Stretch = Stretch.Uniform
+            };
+            return p;
+        }
+
+        private Button BuildGreenSvgDownloadButton()
+        {
+            var box = new Grid { Width = 38, Height = 38 };
+            var bg = new Border
+            {
+                Background = T.B(T.A(T.Accent, 0x22)),
+                BorderBrush = T.B(T.A(T.Accent, 0x99)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(11),
+                Child = new Viewbox
+                {
+                    Width = 18,
+                    Height = 18,
+                    Child = CreateSvgDownloadGlyph(18, T.Accent)
+                }
+            };
+            var dot = new Ellipse
+            {
+                Width = 8,
+                Height = 8,
+                Fill = T.B(T.AccentLight),
+                Stroke = T.B(T.Rail),
+                StrokeThickness = 1.5,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, -2, -2, 0)
+            };
+            box.Children.Add(bg);
+            box.Children.Add(dot);
+
+            var btn = new Button
+            {
+                Content = box,
+                Width = 60,
+                Height = 46,
+                Margin = new Thickness(0, 0, 0, 6),
+                ToolTip = "Доступно обновление — нажмите, чтобы скачать"
+            };
+            btn.SetResourceReference(StyleProperty, "Btn.Ghost");
+            return btn;
+        }
+
+        private Border BuildUpdateBanner()
+        {
+            var g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var iconBox = new Border
+            {
+                Width = 38,
+                Height = 38,
+                CornerRadius = new CornerRadius(10),
+                Background = T.B(T.A(T.Accent, 0x20)),
+                BorderBrush = T.B(T.A(T.Accent, 0x55)),
+                BorderThickness = new Thickness(1),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new Viewbox { Width = 18, Height = 18, Child = CreateSvgDownloadGlyph(18, T.Accent) }
+            };
+            g.Children.Add(iconBox);
+
+            var texts = new StackPanel { Margin = new Thickness(14, 0, 14, 0), VerticalAlignment = VerticalAlignment.Center };
+            _updateBannerTitle = new TextBlock { FontSize = 13.5, FontWeight = FontWeights.Bold, Foreground = T.B(T.Fg) };
+            _updateBannerSub = new TextBlock { FontSize = 12, Foreground = T.B(T.Muted), Margin = new Thickness(0, 2, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis };
+            texts.Children.Add(_updateBannerTitle);
+            texts.Children.Add(_updateBannerSub);
+            Grid.SetColumn(texts, 1);
+            g.Children.Add(texts);
+
+            var btns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var goBtn = Ui.Button("Btn.Primary", null, "Обновиться");
+            goBtn.Padding = new Thickness(14, 7, 14, 7);
+            goBtn.Margin = new Thickness(0, 0, 8, 0);
+            goBtn.Click += delegate { if (_availableUpdate != null) DownloadAndApplyUpdate(_availableUpdate); };
+
+            var muteBtn = Ui.Button("Btn.Ghost", null, "Больше не показывать");
+            muteBtn.Margin = new Thickness(0, 0, 4, 0);
+            muteBtn.Click += delegate { DismissUpdateBanner(true); };
+
+            var closeBtn = Ui.Button("Btn.Ghost", Glyph.Close, null);
+            closeBtn.ToolTip = "Скрыть до следующего запуска";
+            closeBtn.Click += delegate { DismissUpdateBanner(false); };
+
+            btns.Children.Add(goBtn);
+            btns.Children.Add(muteBtn);
+            btns.Children.Add(closeBtn);
+            Grid.SetColumn(btns, 2);
+            g.Children.Add(btns);
+
+            var bannerBg = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 0) };
+            bannerBg.GradientStops.Add(new GradientStop(T.A(T.Accent, 0x1A), 0));
+            bannerBg.GradientStops.Add(new GradientStop(T.A(T.Accent, 0x06), 1));
+            bannerBg.Freeze();
+
+            return new Border
+            {
+                Background = bannerBg,
+                BorderBrush = T.B(T.A(T.Accent, 0x55)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(14),
+                Padding = new Thickness(16, 12, 14, 12),
+                Margin = new Thickness(0, 0, 0, 14),
+                Visibility = Visibility.Collapsed,
+                Child = g
+            };
+        }
+
+        private void OnUpdateAvailableChanged(bool showBannerNow)
+        {
+            if (_availableUpdate == null)
+            {
+                if (_updateDownloadBtn != null) _updateDownloadBtn.Visibility = Visibility.Collapsed;
+                if (_updateBanner != null) _updateBanner.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            if (_updateDownloadBtn != null)
+            {
+                _updateDownloadBtn.ToolTip = string.Format("Доступна новая версия {0} — нажмите, чтобы скачать обновление", _availableUpdate.TagName);
+                if (_updateDownloadBtn.Visibility != Visibility.Visible)
+                {
+                    _updateDownloadBtn.Visibility = Visibility.Visible;
+                    Anim.In(_updateDownloadBtn, 0, 8, 280);
+                }
+            }
+
+            bool dismissed = string.Equals(_availableUpdate.TagName, _dismissedUpdateTag, StringComparison.OrdinalIgnoreCase);
+            if (_updateBanner != null && (showBannerNow || !dismissed))
+            {
+                _updateBannerTitle.Text = string.Format("Доступно обновление {0} (сейчас v{1})", _availableUpdate.TagName, Version);
+                string firstLine = (_availableUpdate.Notes ?? "").Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+                    .Select(l => l.Trim().TrimStart('#', '-', '*', ' ')).FirstOrDefault(l => l.Length > 0);
+                _updateBannerSub.Text = !string.IsNullOrEmpty(firstLine)
+                    ? firstLine
+                    : "Сейвы, кэш и ваши настройки останутся нетронутыми.";
+                if (_updateBanner.Visibility != Visibility.Visible)
+                {
+                    _updateBanner.Visibility = Visibility.Visible;
+                    Anim.In(_updateBanner, 0, -10, 320);
+                }
+            }
+        }
+
+        private UIElement BuildFooterRest(Grid g)
+        {
 
             _prepBtn = new Button { Content = Ui.IconLabel(Glyph.Flame, "Прогреть шейдеры"), Height = 52, Padding = new Thickness(20, 0, 20, 0), ToolTip = "Скомпилировать шейдеры заранее (~2–5 мин) — меньше фризов в первой сессии" };
             _prepBtn.SetResourceReference(StyleProperty, "Btn.Secondary");
