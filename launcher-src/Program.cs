@@ -75,10 +75,10 @@ namespace BigAuraLauncher
     /// </summary>
     public partial class MainWindow : Window
     {
-        public const string Version = "1.0.3";
+        public const string Version = "1.0.4";
         private const string DonateUrl = "https://www.donationalerts.com/r/shhriff";
-        private const string ReleasesUrl = "https://github.com/karl-junhky/big-aura/releases";
-        private const string LatestReleaseApiUrl = "https://api.github.com/repos/karl-junhky/big-aura/releases/latest";
+        private const string ReleasesUrl = "https://github.com/karl-junhky/big-aura-gtx/releases";
+        private const string LatestReleaseApiUrl = "https://api.github.com/repos/karl-junhky/big-aura-gtx/releases/latest";
 
         private readonly string _rootDir;
         private readonly string _engineDir;
@@ -99,6 +99,9 @@ namespace BigAuraLauncher
         private double _vramGb;
 
         private int _fpsLimit = 40;
+        private string _outputResolution = "auto";
+        private string _renderScale = "auto";
+        private string _upscaler = "auto";
         private bool _keepSettings;
         private bool _detailedLogs;
         private bool _autoPullSaves = true;
@@ -518,6 +521,9 @@ namespace BigAuraLauncher
                     string v = line.Substring(idx + 1).Trim();
                     if (k == "preset" && _presets.Any(p => p.Id == v)) { _selectedPresetId = v; _presetFromConfig = true; }
                     else if (k == "fps_limit") { int f; if (int.TryParse(v, out f)) _fpsLimit = f; }
+                    else if (k == "output_resolution" && IsSupportedOutputResolution(v)) _outputResolution = NormalizeOutputResolution(v);
+                    else if (k == "render_scale" && IsSupportedRenderScale(v)) _renderScale = NormalizeRenderScale(v);
+                    else if (k == "upscaler" && IsSupportedUpscaler(v)) _upscaler = NormalizeUpscaler(v);
                     else if (k == "keep_settings") _keepSettings = v == "1";
                     else if (k == "detailed_logs") _detailedLogs = v == "1";
                     else if (k == "auto_pull_saves") _autoPullSaves = v != "0";
@@ -532,12 +538,153 @@ namespace BigAuraLauncher
             var sb = new StringBuilder();
             sb.AppendLine("preset = " + _selectedPresetId);
             sb.AppendLine("fps_limit = " + _fpsLimit.ToString(CultureInfo.InvariantCulture));
+            sb.AppendLine("output_resolution = " + _outputResolution);
+            sb.AppendLine("render_scale = " + _renderScale);
+            sb.AppendLine("upscaler = " + _upscaler);
             sb.AppendLine("keep_settings = " + (_keepSettings ? "1" : "0"));
             sb.AppendLine("detailed_logs = " + (_detailedLogs ? "1" : "0"));
             sb.AppendLine("auto_pull_saves = " + (_autoPullSaves ? "1" : "0"));
             if (!string.IsNullOrEmpty(_dismissedUpdateTag))
                 sb.AppendLine("dismissed_update = " + _dismissedUpdateTag);
             try { File.WriteAllText(_configIniPath, sb.ToString(), Encoding.UTF8); } catch { }
+        }
+
+        private static readonly string[] AllowedOutputResolutions =
+        {
+            "auto", "1280x720", "1664x936", "1920x1080", "2560x1440", "3840x2160",
+            "1280x800", "1680x1050", "1920x1200", "2560x1600", "3440x1440", "3840x2400"
+        };
+
+        private static readonly string[] AllowedRenderScales =
+        {
+            "auto", "1.0", "0.77", "0.667", "0.58", "0.5", "0.333"
+        };
+
+        private static readonly string[] AllowedUpscalers =
+        {
+            "auto", "fsr", "dlss", "xess", "off"
+        };
+
+        private static bool IsSupportedOutputResolution(string v)
+        {
+            return AllowedOutputResolutions.Any(x => string.Equals(x, (v ?? "").Trim(), StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static string NormalizeOutputResolution(string v)
+        {
+            string hit = AllowedOutputResolutions.FirstOrDefault(x => string.Equals(x, (v ?? "").Trim(), StringComparison.OrdinalIgnoreCase));
+            return hit ?? "auto";
+        }
+
+        private static bool IsSupportedRenderScale(string v)
+        {
+            if (string.Equals((v ?? "").Trim(), "auto", StringComparison.OrdinalIgnoreCase)) return true;
+            double d;
+            return double.TryParse((v ?? "").Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out d) && d >= 0.33 && d <= 1.0;
+        }
+
+        private static string NormalizeRenderScale(string v)
+        {
+            string t = (v ?? "").Trim();
+            if (string.Equals(t, "auto", StringComparison.OrdinalIgnoreCase)) return "auto";
+            double d;
+            if (!double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out d)) return "auto";
+            foreach (string s in AllowedRenderScales)
+            {
+                if (s == "auto") continue;
+                double sv;
+                if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out sv) && Math.Abs(sv - d) < 0.005)
+                    return s;
+            }
+            return Math.Max(0.33, Math.Min(1.0, d)).ToString("0.###", CultureInfo.InvariantCulture);
+        }
+
+        private static bool IsSupportedUpscaler(string v)
+        {
+            return AllowedUpscalers.Any(x => string.Equals(x, (v ?? "").Trim(), StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static string NormalizeUpscaler(string v)
+        {
+            string hit = AllowedUpscalers.FirstOrDefault(x => string.Equals(x, (v ?? "").Trim(), StringComparison.OrdinalIgnoreCase));
+            return hit ?? "auto";
+        }
+
+        private void GetEffectiveResolution(out int outW, out int outH, out int renW, out int renH, out double scale, out string upscalerName)
+        {
+            PresetProfile p = Preset(_selectedPresetId);
+            outW = 1920; outH = 1080;
+            if (_outputResolution != "auto")
+            {
+                string[] parts = _outputResolution.Split('x');
+                int w, h;
+                if (parts.Length == 2 && int.TryParse(parts[0], out w) && int.TryParse(parts[1], out h))
+                {
+                    outW = w; outH = h;
+                }
+            }
+
+            scale = p.Scale;
+            if (_renderScale != "auto")
+            {
+                double parsed;
+                if (double.TryParse(_renderScale, NumberStyles.Float, CultureInfo.InvariantCulture, out parsed) && parsed >= 0.33 && parsed <= 1.0)
+                    scale = parsed;
+            }
+
+            renW = (int)Math.Round(outW * scale / 2.0) * 2;
+            renH = (int)Math.Round(outH * scale / 2.0) * 2;
+            if (Math.Abs(scale - 1.0) < 0.001) { renW = outW; renH = outH; }
+
+            if (_upscaler == "fsr") upscalerName = "FSR";
+            else if (_upscaler == "dlss") upscalerName = "DLSS";
+            else if (_upscaler == "xess") upscalerName = "XeSS";
+            else if (_upscaler == "off") upscalerName = "TAAU";
+            else upscalerName = "FSR";
+        }
+
+        private string FormatEffectiveResolutionShort()
+        {
+            int ow, oh, rw, rh; double sc; string up;
+            GetEffectiveResolution(out ow, out oh, out rw, out rh, out sc, out up);
+            if (_keepSettings && _outputResolution == "auto" && _renderScale == "auto")
+                return "из F10";
+            if (rw == ow && rh == oh)
+                return string.Format("{0}×{1} натив", ow, oh);
+            return string.Format("{0}p→{1}p", rh, oh);
+        }
+
+        private string FormatEffectiveResolutionFull()
+        {
+            int ow, oh, rw, rh; double sc; string up;
+            GetEffectiveResolution(out ow, out oh, out rw, out rh, out sc, out up);
+            if (_keepSettings && _outputResolution == "auto" && _renderScale == "auto")
+                return "Из настроек F10 (settings.ini)";
+            if (rw == ow && rh == oh)
+                return string.Format("{0}×{1} натив (100% · {2})", ow, oh, up);
+            return string.Format("{0}×{1} → {2}×{3} ({4}% · {5})", rw, rh, ow, oh, (int)Math.Round(sc * 100), up);
+        }
+
+        private string GetResolutionWarning()
+        {
+            int ow, oh, rw, rh; double sc; string up;
+            GetEffectiveResolution(out ow, out oh, out rw, out rh, out sc, out up);
+            bool isNative = Math.Abs(sc - 1.0) < 0.001;
+            if (isNative)
+            {
+                bool allowedOut = (ow == 1280 && (oh == 720 || oh == 800)) ||
+                                  (ow == 1664 && oh == 936) ||
+                                  (ow == 1680 && oh == 1050) ||
+                                  (ow == 1920 && (oh == 1080 || oh == 1200)) ||
+                                  (ow == 2560 && oh == 1440);
+                if (!allowedOut)
+                    return "На Series S режим 100% натив поддерживается при выводе до 2560×1440 (иначе движок вернёт 66.7%).";
+                if (up == "XeSS" || up == "TAAU")
+                    return "Для 100% натива на Series S выберите апскейлер FSR или DLSS (иначе движок сбросит масштаб на 66.7%).";
+            }
+            if (_vramGb > 0 && _vramGb <= 6.5 && (ow * oh > 1920 * 1080 || rw * rh > 1664 * 936))
+                return "Внимание: высокое разрешение на 4–6 GB VRAM повышает риск переполнения видеопамяти и фризов.";
+            return "";
         }
 
         private string ReadConfiguredPath(string fileName)
@@ -1167,8 +1314,10 @@ namespace BigAuraLauncher
                     File.Copy(presetIni, settingsPath, true);
                 }
 
+                int effOw, effOh, effRw, effRh; double effSc; string effUp;
+                GetEffectiveResolution(out effOw, out effOh, out effRw, out effRh, out effSc, out effUp);
                 string logDir = Path.Combine(_rootDir, "logs", string.Format("{0}-{1}p-card{2}",
-                    DateTime.Now.ToString("yyyyMMdd-HHmmss"), (int)Math.Round(1920 * p.Scale), p.CardBudget));
+                    DateTime.Now.ToString("yyyyMMdd-HHmmss"), effRh, p.CardBudget));
                 Directory.CreateDirectory(logDir);
 
                 string titleExe = Path.Combine(_gameDir, "game_scarlett_master.exe");
@@ -1249,7 +1398,14 @@ namespace BigAuraLauncher
             env["LARP_DATA_DIR"] = _dataDir;
             env["LARP_MODS_DIR"] = _modsDir;
             env["LARP_FRAME_RATE"] = fpsLimit.ToString(inv);
-            env["LARP_UPSCALER_SCALE"] = p.Scale.ToString(inv);
+            if (_outputResolution != "auto")
+                env["LARP_RESOLUTION"] = _outputResolution;
+            if (_renderScale != "auto")
+                env["LARP_UPSCALER_SCALE"] = _renderScale;
+            else if (!_keepSettings)
+                env["LARP_UPSCALER_SCALE"] = p.Scale.ToString(inv);
+            if (_upscaler != "auto")
+                env["LARP_UPSCALER"] = _upscaler;
             env["LARP_MEM_LOG"] = detailedLogs ? "1" : "0";
             env["LARP_CARD_TIMES"] = detailedLogs ? "1" : "0";
             env["LARP_FP16_FULL"] = "0";
@@ -1268,7 +1424,7 @@ namespace BigAuraLauncher
                 env["LARP_SOFT_RT"] = "1";
                 env["LARP_SOFT_RT_MISS"] = "1";
                 env["LARP_RDNA1_AMBIENT"] = "0.85";
-                env["LARP_RDNA1_AMBIENT_SHADE"] = "0.85,0.42";
+                env["LARP_RDNA1_AMBIENT_SHADE"] = "0.45,0.18";
                 env["LARP_RDNA1_AMBIENT_REFLECT"] = "0.80";
                 env["LARP_RDNA1_AMBIENT_AIR"] = "1.20";
                 env["LARP_RDNA1_AMBIENT_ALPHA"] = "1.0";

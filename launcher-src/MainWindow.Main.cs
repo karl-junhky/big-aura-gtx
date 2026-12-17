@@ -64,6 +64,11 @@ namespace BigAuraLauncher
         // settings
         private readonly List<RadioButton> _fpsSegs = new List<RadioButton>();
         private static readonly int[] FpsValues = { 30, 40, 60, 0 };
+        private readonly List<RadioButton> _outResSegs = new List<RadioButton>();
+        private readonly List<RadioButton> _renScaleSegs = new List<RadioButton>();
+        private readonly List<RadioButton> _upscalerSegs = new List<RadioButton>();
+        private TextBlock _resLiveBadge, _resPreviewText, _homeResSummary;
+        private StatusLine _resWarnLine;
         private CheckBox _keepSwitch, _logsSwitch;
 
         // updates
@@ -226,8 +231,37 @@ namespace BigAuraLauncher
                 if (!_inSetup) SaveLauncherConfig();
             }));
 
+            st.Children.Add(BuildQuickResolutionBar());
             st.Children.Add(BuildDetailCard());
             return st;
+        }
+
+        private UIElement BuildQuickResolutionBar()
+        {
+            var g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            g.Children.Add(Ui.IconTile(Glyph.Monitor, T.Accent2, 34));
+
+            var mid = new StackPanel { Margin = new Thickness(14, 0, 14, 0), VerticalAlignment = VerticalAlignment.Center };
+            mid.Children.Add(new TextBlock { Text = "Нативное (рендер) и выводимое разрешение", FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = T.B(T.Muted) });
+            _homeResSummary = new TextBlock { FontSize = 13.5, FontWeight = FontWeights.SemiBold, Foreground = T.B(T.Fg), Margin = new Thickness(0, 2, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis };
+            mid.Children.Add(_homeResSummary);
+            Grid.SetColumn(mid, 1);
+            g.Children.Add(mid);
+
+            var btn = Ui.Button("Btn.Secondary", Glyph.Settings, "Изменить разрешение");
+            btn.Padding = new Thickness(14, 7, 14, 7);
+            btn.VerticalAlignment = VerticalAlignment.Center;
+            btn.Click += delegate { ShowPage(2, true); };
+            Grid.SetColumn(btn, 2);
+            g.Children.Add(btn);
+
+            var card = Ui.Card(g, new Thickness(18, 12, 18, 12));
+            card.Margin = new Thickness(0, 14, 0, 0);
+            return card;
         }
 
         private UIElement BuildHero()
@@ -438,12 +472,41 @@ namespace BigAuraLauncher
             }
             if (_wPresetWhy != null) _wPresetWhy.Text = p.WhySummary;
             UpdatePlaySub();
+            UpdateResolutionUi();
         }
 
         private void UpdatePlaySub()
         {
             if (_playSub == null) return;
-            _playSub.Text = Preset(_selectedPresetId).Title + " · " + (_fpsLimit == 0 ? "без лока" : _fpsLimit + " FPS");
+            _playSub.Text = Preset(_selectedPresetId).Title + " · " + FormatEffectiveResolutionShort() + " · " + (_fpsLimit == 0 ? "без лока" : _fpsLimit + " FPS");
+        }
+
+        private void UpdateResolutionUi()
+        {
+            string full = FormatEffectiveResolutionFull();
+            if (_homeResSummary != null) _homeResSummary.Text = full;
+            if (_resLiveBadge != null) _resLiveBadge.Text = FormatEffectiveResolutionShort();
+            if (_resPreviewText != null)
+            {
+                string monitor = "";
+                try
+                {
+                    var b = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
+                    monitor = string.Format("  ·  Экран: {0}×{1}", b.Width, b.Height);
+                }
+                catch { }
+                _resPreviewText.Text = "Итого: " + full + monitor;
+            }
+            if (_resWarnLine != null)
+            {
+                string warn = GetResolutionWarning();
+                if (string.IsNullOrEmpty(warn)) _resWarnLine.Root.Visibility = Visibility.Collapsed;
+                else
+                {
+                    _resWarnLine.Root.Visibility = Visibility.Visible;
+                    _resWarnLine.Set(Glyph.Warning, warn, T.Warn);
+                }
+            }
         }
 
         private void UpdateHardwareUi()
@@ -842,11 +905,14 @@ namespace BigAuraLauncher
             fp.Children.Add(segHost);
             st.Children.Add(Ui.Card(fp));
 
+            // Resolution & native render scale
+            st.Children.Add(BuildResolutionSettingsCard());
+
             // switches
             var sw = new StackPanel();
             _keepSwitch = Ui.Switch("Сохранять мои настройки из F10", "Не перезаписывать settings.ini пресетом при запуске — оставить то, что вы поменяли в игре.");
             _keepSwitch.IsChecked = _keepSettings;
-            _keepSwitch.Click += delegate { _keepSettings = _keepSwitch.IsChecked == true; SaveLauncherConfig(); };
+            _keepSwitch.Click += delegate { _keepSettings = _keepSwitch.IsChecked == true; SaveLauncherConfig(); UpdatePlaySub(); UpdateResolutionUi(); };
             sw.Children.Add(_keepSwitch);
             sw.Children.Add(new Border { Height = 1, Background = T.B(T.Line), Margin = new Thickness(0, 16, 0, 16) });
             _logsSwitch = Ui.Switch("Подробный тайминг-лог", "Для диагностики и разбора в ИИ. Немного нагружает CPU — в обычной игре лучше выключить.");
@@ -1182,7 +1248,145 @@ namespace BigAuraLauncher
                 Child = g
             };
             UpdatePlaySub();
+            UpdateResolutionUi();
             return footer;
+        }
+
+        private Border BuildResolutionSettingsCard()
+        {
+            var root = new StackPanel();
+
+            var hdr = new Grid();
+            var ht = new StackPanel();
+            ht.Children.Add(new TextBlock { Text = "Разрешение и апскейл", FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = T.B(T.Fg) });
+            ht.Children.Add(new TextBlock { Text = "Можно отдельно задать выводимое разрешение окна/экрана и внутреннее (нативное) разрешение рендера.", FontSize = 12, Foreground = T.B(T.Muted), Margin = new Thickness(0, 3, 0, 0), TextWrapping = TextWrapping.Wrap });
+            hdr.Children.Add(ht);
+
+            var badgeBorder = new Border
+            {
+                Background = T.B(T.A(T.Accent, 0x1E)),
+                BorderBrush = T.B(T.A(T.Accent, 0x55)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(10, 4, 10, 4),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top
+            };
+            _resLiveBadge = new TextBlock { FontSize = 11.5, FontWeight = FontWeights.Bold, Foreground = T.B(T.AccentLight) };
+            badgeBorder.Child = _resLiveBadge;
+            hdr.Children.Add(badgeBorder);
+            root.Children.Add(hdr);
+
+            // 1. Output resolution
+            root.Children.Add(new TextBlock { Text = "Выводимое разрешение (экран)", FontSize = 12.5, FontWeight = FontWeights.SemiBold, Foreground = T.B(T.Fg), Margin = new Thickness(0, 16, 0, 6) });
+            var outItems = new[]
+            {
+                Tuple.Create("auto", "По профилю (1080p)"),
+                Tuple.Create("1280x720", "720p (1280×720)"),
+                Tuple.Create("1664x936", "900p (1664×936)"),
+                Tuple.Create("1920x1080", "1080p (1920×1080)"),
+                Tuple.Create("2560x1440", "1440p (2560×1440)"),
+                Tuple.Create("3840x2160", "4K (3840×2160)"),
+                Tuple.Create("1280x800", "1280×800"),
+                Tuple.Create("1680x1050", "1680×1050"),
+                Tuple.Create("1920x1200", "1920×1200"),
+                Tuple.Create("2560x1600", "2560×1600"),
+                Tuple.Create("3440x1440", "3440×1440 (21:9)")
+            };
+            root.Children.Add(BuildWrapSegGroup("outres", outItems, _outputResolution, _outResSegs, val =>
+            {
+                _outputResolution = val;
+                SaveLauncherConfig();
+                UpdatePlaySub();
+                UpdateResolutionUi();
+            }));
+
+            // 2. Native / internal render scale
+            root.Children.Add(new TextBlock { Text = "Нативное / внутреннее разрешение (рендер)", FontSize = 12.5, FontWeight = FontWeights.SemiBold, Foreground = T.B(T.Fg), Margin = new Thickness(0, 14, 0, 6) });
+            var scaleItems = new[]
+            {
+                Tuple.Create("auto", "По профилю"),
+                Tuple.Create("1.0", "100% Натив"),
+                Tuple.Create("0.77", "77% Ultra Q"),
+                Tuple.Create("0.667", "67% Quality"),
+                Tuple.Create("0.58", "58% Balanced"),
+                Tuple.Create("0.5", "50% Perf"),
+                Tuple.Create("0.333", "33% Ultra Perf")
+            };
+            root.Children.Add(BuildWrapSegGroup("renscale", scaleItems, _renderScale, _renScaleSegs, val =>
+            {
+                _renderScale = val;
+                SaveLauncherConfig();
+                UpdatePlaySub();
+                UpdateResolutionUi();
+            }));
+
+            // 3. Upscaler backend
+            root.Children.Add(new TextBlock { Text = "Апскейлер", FontSize = 12.5, FontWeight = FontWeights.SemiBold, Foreground = T.B(T.Fg), Margin = new Thickness(0, 14, 0, 6) });
+            var upItems = new[]
+            {
+                Tuple.Create("auto", "По профилю (FSR)"),
+                Tuple.Create("fsr", "FSR"),
+                Tuple.Create("dlss", "DLSS"),
+                Tuple.Create("xess", "XeSS"),
+                Tuple.Create("off", "TAAU (выкл)")
+            };
+            root.Children.Add(BuildWrapSegGroup("upscaler", upItems, _upscaler, _upscalerSegs, val =>
+            {
+                _upscaler = val;
+                SaveLauncherConfig();
+                UpdatePlaySub();
+                UpdateResolutionUi();
+            }));
+
+            _resPreviewText = new TextBlock { FontSize = 12, FontFamily = T.FontMono, Foreground = T.B(T.Accent2), Margin = new Thickness(0, 14, 0, 0), TextWrapping = TextWrapping.Wrap };
+            root.Children.Add(_resPreviewText);
+
+            _resWarnLine = new StatusLine();
+            _resWarnLine.Root.Margin = new Thickness(0, 10, 0, 0);
+            _resWarnLine.Root.Visibility = Visibility.Collapsed;
+            root.Children.Add(_resWarnLine.Root);
+
+            var card = Ui.Card(root);
+            card.Margin = new Thickness(0, 14, 0, 0);
+            return card;
+        }
+
+        private Border BuildWrapSegGroup(string groupName, Tuple<string, string>[] items, string currentVal, List<RadioButton> bucket, Action<string> onPick)
+        {
+            var host = new Border
+            {
+                Background = T.B(T.Panel),
+                BorderBrush = T.B(T.Border),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(4)
+            };
+            var wrap = new WrapPanel();
+            bool any = false;
+            foreach (var item in items)
+            {
+                string val = item.Item1;
+                bool matched = string.Equals(val, currentVal, StringComparison.OrdinalIgnoreCase);
+                if (matched) any = true;
+                var rb = new RadioButton
+                {
+                    Content = item.Item2,
+                    GroupName = groupName,
+                    IsChecked = matched,
+                    Height = 32,
+                    Padding = new Thickness(12, 0, 12, 0),
+                    FontSize = 12.2,
+                    Margin = new Thickness(0, 1, 2, 1)
+                };
+                rb.SetResourceReference(StyleProperty, "Seg");
+                rb.Checked += delegate { onPick(val); };
+                bucket.Add(rb);
+                wrap.Children.Add(rb);
+            }
+            if (!any && bucket.Count > 0) bucket[0].IsChecked = true;
+            host.Child = wrap;
+            return host;
         }
 
         private void SetStatus(string text, StatusKind kind)

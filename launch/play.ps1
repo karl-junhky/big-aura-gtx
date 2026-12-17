@@ -125,7 +125,7 @@ if (-not $HardwareRt) {
     $env:LARP_SOFT_RT = '1'
     $env:LARP_SOFT_RT_MISS = '1'
     $env:LARP_RDNA1_AMBIENT = '0.85'
-    $env:LARP_RDNA1_AMBIENT_SHADE = '0.85,0.42'
+    $env:LARP_RDNA1_AMBIENT_SHADE = '0.45,0.18'
     $env:LARP_RDNA1_AMBIENT_REFLECT = '0.80'
     $env:LARP_RDNA1_AMBIENT_AIR = '1.20'
     $env:LARP_RDNA1_AMBIENT_ALPHA = '1.0'
