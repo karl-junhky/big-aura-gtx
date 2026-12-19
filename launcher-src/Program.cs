@@ -75,7 +75,7 @@ namespace BigAuraLauncher
     /// </summary>
     public partial class MainWindow : Window
     {
-        public const string Version = "1.0.4";
+        public const string Version = "1.0.5";
         private const string DonateUrl = "https://www.donationalerts.com/r/shhriff";
         private const string ReleasesUrl = "https://github.com/karl-junhky/big-aura-gtx/releases";
         private const string LatestReleaseApiUrl = "https://api.github.com/repos/karl-junhky/big-aura-gtx/releases/latest";
@@ -171,12 +171,12 @@ namespace BigAuraLauncher
                     IniFile = "settings-fps-30-cleanfast.ini",
                     CmdFile = "PLAY-6GB-CLEANFAST.cmd",
                     Scale = 0.667,
-                    CardBudget = 4850, StreamBudget = 1050, CardOver = 3, KeepSmall = 64, KeptMips = 32,
+                    CardBudget = 4850, StreamBudget = 800, CardOver = 3, KeepSmall = 64, KeptMips = 32,
                     CardCopiesMb = 192, TexBlock = 16, CopySlabMb = 2, CardHeapMb = 32, PipelineWorkers = 2,
                     RenderText = "720p→1080p",
-                    CityText = "25%",
-                    WhySummary = "Оптимальный баланс между чёткой картинкой и стабильными 30–40+ FPS на 6 GB картах. Без мыла VRS, с чистым SoftRT + RDNA1-светом и защитой от падения FPS в долгих сессиях.",
-                    Specs = new[] { "Рендер 1280×720 → 1080p (FSR Balanced)", "CardBudget 4850 MB · Stream 1050 MB", "Толпа 25% · трафик 25% · GI medium", "SoftRT + ReflexOff · BindShape · ColdResidency" },
+                    CityText = "50%",
+                    WhySummary = "Оптимальный баланс между чёткой картинкой и стабильными 30–40+ FPS на 6 GB картах. Без мыла VRS, с новым светом по сетке сцены, дальними тенями и плотной укладкой видеопамяти против фризов.",
+                    Specs = new[] { "Рендер 1280×720 → 1080p (FSR Balanced)", "CardBudget 4850 MB · Stream 800 MB", "Толпа 50% · трафик 50% · GI medium", "Новый свет · тени до 350 м · HeapTight" },
                     TipText = "Для GTX 1660 SUPER: лёгкий разгон GPU (+120 Core / +600 Mem / PL 108%) поднимает город с 23–26 до 30–40 FPS. Встроенный FrameGen на 6 GB лучше не включать — съедает VRAM."
                 },
                 new PresetProfile
@@ -196,6 +196,24 @@ namespace BigAuraLauncher
                     WhySummary = "Для видеокарт с 4 GB VRAM (GTX 1650) или слабых систем, где игра упирается в нехватку видеопамяти и процессора в плотном городе.",
                     Specs = new[] { "Рендер 1280×720 → 1080p (FSR Balanced)", "CardBudget 3450 MB · Stream 850 MB", "Толпа 15% · трафик 15% · lod_scale 0.4", "SoftRT + бережный бюджет VRAM под 4 GB" },
                     TipText = "Выбирайте для 4 GB видеокарт (GTX 1650) или при предупреждении VRAM FULL. Картинка остаётся чистой (720p, без VRS), но машин и пешеходов меньше."
+                },
+                new PresetProfile
+                {
+                    Id = "ghetto",
+                    Title = "Ghetto",
+                    Subtitle = "Слабый ПК · максимум FPS",
+                    Badge = "ГЕТТО 60",
+                    Glyph = BigAuraLauncher.Glyph.Bolt,
+                    IniFile = "settings-ghetto-60.ini",
+                    CmdFile = "PLAY-GHETTO-60FPS.cmd",
+                    Scale = 0.34,
+                    CardBudget = 4850, StreamBudget = 600, CardOver = 4, KeepSmall = 64, KeptMips = 32,
+                    CardCopiesMb = 192, TexBlock = 16, CopySlabMb = 2, CardHeapMb = 32, PipelineWorkers = 2,
+                    RenderText = "367p→1080p",
+                    CityText = "10%",
+                    WhySummary = "Вырезано всё, что можно: теней от солнца и ламп нет, толпа и трафик 10%, рендер 653×367. На GTX 1660 SUPER около 40 FPS в городе и 45–60 в лёгких сценах. Миссии лучше проходить на CleanFast: машин почти нет, персонажи в катсценах могут пропадать.",
+                    Specs = new[] { "Рендер 653×367 → 1080p (FSR Ultra Perf)", "CardBudget 4850 MB · Stream 600 MB", "Толпа 10% · трафик 10% · lod_scale 0.25", "Без теней солнца и ламп · лимит 60 FPS" },
+                    TipText = "Лимит FPS в этом профиле поднимается до 60 сам. Для 4 GB карт бюджет видеопамяти автоматически снижается до 3450 MB. Первый запуск долгий: собираются шейдеры."
                 },
                 new PresetProfile
                 {
@@ -1317,7 +1335,7 @@ namespace BigAuraLauncher
                 int effOw, effOh, effRw, effRh; double effSc; string effUp;
                 GetEffectiveResolution(out effOw, out effOh, out effRw, out effRh, out effSc, out effUp);
                 string logDir = Path.Combine(_rootDir, "logs", string.Format("{0}-{1}p-card{2}",
-                    DateTime.Now.ToString("yyyyMMdd-HHmmss"), effRh, p.CardBudget));
+                    DateTime.Now.ToString("yyyyMMdd-HHmmss"), effRh, CardBudgetFor(p)));
                 Directory.CreateDirectory(logDir);
 
                 string titleExe = Path.Combine(_gameDir, "game_scarlett_master.exe");
@@ -1325,14 +1343,14 @@ namespace BigAuraLauncher
                 {
                     FileName = _auraExe,
                     Arguments = string.Format("run \"{0}\" --execute --console series-s --stream-budget {1} --card-budget {2} -- -skipToIIS",
-                        titleExe, p.StreamBudget, p.CardBudget),
+                        titleExe, p.StreamBudget, CardBudgetFor(p)),
                     WorkingDirectory = _engineDir,
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true
                 };
-                ApplyEnvironment(psi, p, _fpsLimit, _detailedLogs);
+                ApplyEnvironment(psi, p, FpsLimitFor(p), _detailedLogs);
 
                 SetBusy(true, true, "Игра запущена · " + p.Title + " · лог пишется в logs\\" + Path.GetFileName(logDir));
                 Task.Run(() => RunGameProcess(psi, logDir));
@@ -1383,6 +1401,17 @@ namespace BigAuraLauncher
                 else SetBusy(false, false, string.Format("Игра завершилась с кодом {0}. Смотрите logs\\{1}\\log.err", exitCode, Path.GetFileName(logDir)), StatusKind.Warn);
                 RefreshSavesStatus();
             }));
+        }
+
+        /// <summary>Ghetto always runs with at least a 60 FPS limit; 0 stays "no limit".</summary>
+        private int FpsLimitFor(PresetProfile p)
+        {
+            return p.Id == "ghetto" && _fpsLimit > 0 && _fpsLimit < 60 ? 60 : _fpsLimit;
+        }
+
+        private int CardBudgetFor(PresetProfile p)
+        {
+            return p.Id == "ghetto" && _vramGb > 0 && _vramGb <= 4.5 ? 3450 : p.CardBudget;
         }
 
         private void ApplyEnvironment(ProcessStartInfo psi, PresetProfile p, int fpsLimit, bool detailedLogs)
@@ -1463,6 +1492,35 @@ namespace BigAuraLauncher
             env["LARP_VRAM_FULL_PCT"] = "86";
             env["LARP_VRAM_GIVE_BACK"] = "1";
             env["LARP_COLD_RESIDENCY"] = "1";
+
+            // Same switches as launch\play.ps1 -Tuned39 / -Ghetto.
+            bool ghetto = p.Id == "ghetto";
+            if (p.Id == "cleanfast" || ghetto)
+            {
+                foreach (string k in new[] { "LARP_SUN_TILE_PACK", "LARP_WATER_TAPS", "LARP_VRAM_FULL_PCT", "LARP_VRAM_GIVE_BACK", "LARP_COLD_RESIDENCY" })
+                    env.Remove(k);
+                env["LARP_SHADER_REPLACE"] = Path.Combine(_engineDir, "shader-replace-gather");
+                env["LARP_RDNA1_AMBIENT_REFLECT"] = "0.60";
+                env["LARP_RDNA1_AMBIENT_AIR"] = "0.80";
+                env["LARP_RDNA1_AMBIENT_ALPHA"] = "0.80";
+                env["LARP_RDNA1_AMBIENT_ROOM"] = "1";
+                env["LARP_COMPACT_PACE"] = "1";
+                env["LARP_HEAP_TIGHT"] = "1";
+                env["LARP_THIN_PRIORITY"] = "1";
+            }
+            if (p.Id == "cleanfast")
+            {
+                env["LARP_LIGHT_GRID"] = "1";
+                env["LARP_SHADOW_FAR"] = "2";
+                env["LARP_GLASS_SHADE"] = "0.6";
+            }
+            if (ghetto)
+            {
+                env.Remove("LARP_DYN_LOD");
+                env["LARP_GHETTO"] = "1";
+                env["LARP_GHETTO_SHADOWS"] = "1";
+                env["LARP_GHETTO_FILE"] = Path.Combine(_rootDir, "presets", "ghetto-skip.txt");
+            }
         }
 
         private bool ValidateReadyForRun()

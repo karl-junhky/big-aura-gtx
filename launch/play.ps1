@@ -42,7 +42,9 @@ param(
     [int]$VramFullPct = 86,
     [switch]$NoVramGiveBack,
     [switch]$NoColdResidency,
-    [switch]$HardwareRt
+    [switch]$HardwareRt,
+    [switch]$Tuned39,
+    [switch]$Ghetto
 )
 
 $ErrorActionPreference = 'Stop'
@@ -194,6 +196,29 @@ if ($CardHeapMb -gt 0) { $env:LARP_CARD_HEAP_MB = "$CardHeapMb" }
 $env:LARP_VRAM_FULL_PCT = "$VramFullPct"
 $env:LARP_VRAM_GIVE_BACK = $(if ($NoVramGiveBack) { '0' } else { '1' })
 $env:LARP_COLD_RESIDENCY = $(if ($NoColdResidency) { '0' } else { '1' })
+
+# -Tuned39: the tuned 6 GB profile (scene-grid light, far sun shadows, tight VRAM heaps). -Ghetto: everything cut for FPS.
+if ($Tuned39 -or $Ghetto) {
+    foreach ($k in 'LARP_SUN_TILE_PACK', 'LARP_WATER_TAPS', 'LARP_VRAM_FULL_PCT', 'LARP_VRAM_GIVE_BACK', 'LARP_COLD_RESIDENCY') { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
+    $env:LARP_SHADER_REPLACE = Join-Path $engine 'shader-replace-gather'
+    $env:LARP_RDNA1_AMBIENT_REFLECT = '0.60'
+    $env:LARP_RDNA1_AMBIENT_AIR = '0.80'
+    $env:LARP_RDNA1_AMBIENT_ALPHA = '0.80'
+    $env:LARP_RDNA1_AMBIENT_ROOM = '1'
+    $env:LARP_COMPACT_PACE = '1'
+    $env:LARP_HEAP_TIGHT = '1'
+    $env:LARP_THIN_PRIORITY = '1'
+}
+if ($Tuned39) {
+    $env:LARP_LIGHT_GRID = '1'
+    $env:LARP_SHADOW_FAR = '2'
+    $env:LARP_GLASS_SHADE = '0.6'
+}
+if ($Ghetto) {
+    $env:LARP_GHETTO = '1'
+    $env:LARP_GHETTO_SHADOWS = '1'
+    $env:LARP_GHETTO_FILE = Join-Path $root 'presets\ghetto-skip.txt'
+}
 
 if ($Prepare) {
     Write-Host "Preparing shaders into $cache ..."

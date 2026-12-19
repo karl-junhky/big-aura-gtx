@@ -125,7 +125,10 @@ namespace BigAuraLauncher
 
             // ---- sidebar ----
             var side = new DockPanel { Margin = new Thickness(0, 8, 0, 14) };
-            var donate = new Button { Content = Ui.IconLabel(Glyph.Heart, null, 16), Height = 46, Width = 60, Foreground = T.B(T.Warn), ToolTip = "На чай / кастомная настройка под ваш ПК" };
+            var boost = new StackPanel();
+            boost.Children.Add(new TextBlock { Text = "\uEB51", FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 17, HorizontalAlignment = HorizontalAlignment.Center, Foreground = WarmGradient() });
+            boost.Children.Add(new TextBlock { Text = "boost\nupdate x2", FontSize = 9.5, LineHeight = 11.5, LineStackingStrategy = LineStackingStrategy.BlockLineHeight, TextAlignment = TextAlignment.Center, Foreground = T.B(T.Muted), Opacity = 0.85, Margin = new Thickness(0, 5, 0, 0) });
+            var donate = new Button { Content = boost, Height = 62, Width = 76, Padding = new Thickness(2), Foreground = T.B(T.Warn), ToolTip = "Поддержать автора и ускорить обновления x2" };
             donate.SetResourceReference(StyleProperty, "Btn.Ghost");
             donate.Click += delegate { OpenUrl(DonateUrl); };
             DockPanel.SetDock(donate, Dock.Bottom);
@@ -233,7 +236,59 @@ namespace BigAuraLauncher
 
             st.Children.Add(BuildQuickResolutionBar());
             st.Children.Add(BuildDetailCard());
+            st.Children.Add(BuildSupportCard());
             return st;
+        }
+
+        private static LinearGradientBrush WarmGradient()
+        {
+            var g = new LinearGradientBrush(Color.FromRgb(0xFF, 0xB3, 0x47), Color.FromRgb(0xFF, 0x4F, 0x8B), 20);
+            g.Freeze();
+            return g;
+        }
+
+        /// <summary>Warm gradient pill that opens the donation page.</summary>
+        private Button BuildDonateButton(string text)
+        {
+            var label = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            label.Children.Add(new TextBlock { Text = "\uEB52", FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 15, Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 1, 9, 0) });
+            label.Children.Add(new TextBlock { Text = text, FontSize = 14, FontWeight = FontWeights.Bold, Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center });
+
+            var face = new FrameworkElementFactory(typeof(Border));
+            face.SetValue(Border.CornerRadiusProperty, new CornerRadius(13));
+            face.SetValue(Border.BackgroundProperty, WarmGradient());
+            face.SetValue(Border.PaddingProperty, new Thickness(20, 0, 22, 0));
+            var cp = new FrameworkElementFactory(typeof(ContentPresenter));
+            cp.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+            cp.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            face.AppendChild(cp);
+
+            var glow = new System.Windows.Media.Effects.DropShadowEffect { Color = Color.FromRgb(0xFF, 0x5F, 0x7E), BlurRadius = 20, ShadowDepth = 0, Opacity = 0.35 };
+            var btn = new Button { Content = label, Height = 46, Cursor = System.Windows.Input.Cursors.Hand, Template = new ControlTemplate(typeof(Button)) { VisualTree = face }, Effect = glow, ToolTip = "Откроется DonationAlerts", VerticalAlignment = VerticalAlignment.Center };
+            btn.MouseEnter += delegate { glow.Opacity = 0.75; };
+            btn.MouseLeave += delegate { glow.Opacity = 0.35; };
+            btn.Click += delegate { OpenUrl(DonateUrl); };
+            return btn;
+        }
+
+        private UIElement BuildSupportCard()
+        {
+            var g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            g.Children.Add(Ui.IconTile(Glyph.Heart, T.Warn, 42));
+            var mid = new StackPanel { Margin = new Thickness(16, 0, 16, 0), VerticalAlignment = VerticalAlignment.Center };
+            mid.Children.Add(new TextBlock { Text = "Поддержать автора", FontSize = 15.5, FontWeight = FontWeights.Bold, Foreground = T.B(T.Fg) });
+            mid.Children.Add(new TextBlock { Text = "Сборка бесплатная. Донат помогает выпускать обновления в 2 раза быстрее.", FontSize = 12.5, Foreground = T.B(T.Muted), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 0) });
+            Grid.SetColumn(mid, 1);
+            g.Children.Add(mid);
+            var btn = BuildDonateButton("Ускорить обновления x2");
+            Grid.SetColumn(btn, 2);
+            g.Children.Add(btn);
+            var card = Ui.Card(g, new Thickness(18, 16, 18, 16));
+            card.Margin = new Thickness(0, 14, 0, 0);
+            return card;
         }
 
         private UIElement BuildQuickResolutionBar()
@@ -330,10 +385,13 @@ namespace BigAuraLauncher
         private UIElement BuildPresetRow(Dictionary<string, PresetCardView> target, Action<string> onPick)
         {
             var row = new Grid();
-            for (int i = 0; i < _presets.Count; i++)
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            for (int i = 0; i < (_presets.Count + 1) / 2; i++)
             {
-                if (i > 0) row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                if (i > 0) row.RowDefinitions.Add(new RowDefinition { Height = new GridLength(14) });
+                row.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             }
             for (int i = 0; i < _presets.Count; i++)
             {
@@ -342,7 +400,8 @@ namespace BigAuraLauncher
                 string id = p.Id;
                 v.Card.Clicked += () => onPick(id);
                 target[id] = v;
-                Grid.SetColumn(v.Card.Root, i * 2);
+                Grid.SetColumn(v.Card.Root, i % 2 * 2);
+                Grid.SetRow(v.Card.Root, i / 2 * 2);
                 row.Children.Add(v.Card.Root);
             }
             return row;
@@ -478,7 +537,7 @@ namespace BigAuraLauncher
         private void UpdatePlaySub()
         {
             if (_playSub == null) return;
-            _playSub.Text = Preset(_selectedPresetId).Title + " · " + FormatEffectiveResolutionShort() + " · " + (_fpsLimit == 0 ? "без лока" : _fpsLimit + " FPS");
+            _playSub.Text = Preset(_selectedPresetId).Title + " · " + FormatEffectiveResolutionShort() + " · " + (_fpsLimit == 0 ? "без лока" : FpsLimitFor(Preset(_selectedPresetId)) + " FPS");
         }
 
         private void UpdateResolutionUi()
@@ -975,10 +1034,7 @@ namespace BigAuraLauncher
             sgt.Children.Add(new TextBlock { Text = "Личный пресет или готовый промпт — закиньте на чай и оставьте контакт в комментарии.", FontSize = 12, Foreground = T.B(T.Muted), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 0) });
             Grid.SetColumn(sgt, 1);
             sg.Children.Add(sgt);
-            var donate = Ui.Button("Btn.Secondary", Glyph.Heart, "На чай");
-            donate.Foreground = T.B(T.Warn);
-            donate.Click += delegate { OpenUrl(DonateUrl); };
-            donate.VerticalAlignment = VerticalAlignment.Center;
+            var donate = BuildDonateButton("На чай");
             Grid.SetColumn(donate, 2);
             sg.Children.Add(donate);
             var warmBg = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 0) };

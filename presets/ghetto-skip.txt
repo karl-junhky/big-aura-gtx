@@ -1,0 +1,5 @@
+# Ghetto: shader hashes whose draws are dropped (foliage)
+adc5c689b0552cc2 foliage
+64ea0f3428db6a24 foliage
+89a622617919c92a foliage
+6539386abadf88c7 foliage

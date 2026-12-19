@@ -131,12 +131,14 @@ Write-Host '  Выберите основной профиль запуска:' 
 Write-Host '    [1] 6 GB GPU — CleanFast (GTX 1660 / RTX 2060, 720p->1080p FSR, лучший баланс) [Рекомендуется]' -ForegroundColor Green
 Write-Host '    [2] 4-6 GB GPU — Turbo Max FPS (слабые карты, минимум толпы и трафика)' -ForegroundColor White
 Write-Host '    [3] 8+ GB GPU — Native 1080p Quality (больше VRAM и дальность прорисовки)' -ForegroundColor White
+Write-Host '    [4] Гетто 60 — слабый ПК, FPS любой ценой (367p, без теней, толпа 10%)' -ForegroundColor White
 $choice = Read-Host "  Ваш выбор [по умолчанию $recChoice]"
 if ([string]::IsNullOrWhiteSpace($choice)) { $choice = $recChoice }
 
 $targetCmd = switch ($choice.Trim()) {
     '2' { 'PLAY-4-6GB-TURBO.cmd' }
     '3' { 'PLAY-8GB-1080P.cmd' }
+    '4' { 'PLAY-GHETTO-60FPS.cmd' }
     default { 'PLAY-6GB-CLEANFAST.cmd' }
 }
 
