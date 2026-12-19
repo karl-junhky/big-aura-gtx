@@ -75,7 +75,7 @@ namespace BigAuraLauncher
     /// </summary>
     public partial class MainWindow : Window
     {
-        public const string Version = "1.0.5";
+        public const string Version = "1.0.6";
         private const string DonateUrl = "https://www.donationalerts.com/r/shhriff";
         private const string ReleasesUrl = "https://github.com/karl-junhky/big-aura-gtx/releases";
         private const string LatestReleaseApiUrl = "https://api.github.com/repos/karl-junhky/big-aura-gtx/releases/latest";
@@ -551,6 +551,77 @@ namespace BigAuraLauncher
             UpdateHardwareUi();
             UpdateRecommendedUi();
             SelectPreset(_selectedPresetId);
+            if (!_inSetup && !_pagefileAsked) OfferPagefileSetupAsync();
+        }
+
+        // ===================== PAGEFILE (16 GB and less) =====================
+
+        private bool _pagefileAsked;
+
+        private static double ReadRamGb()
+        {
+            try
+            {
+                using (var s = new ManagementObjectSearcher("SELECT TotalPhysicalMemory FROM Win32_ComputerSystem"))
+                    foreach (ManagementObject o in s.Get())
+                        return Convert.ToDouble(o["TotalPhysicalMemory"], CultureInfo.InvariantCulture) / (1024.0 * 1024 * 1024);
+            }
+            catch { }
+            return 0;
+        }
+
+        /// <summary>True when no fixed pagefile of 16 GB or more is set by hand.</summary>
+        private static bool PagefileLooksSmall()
+        {
+            try
+            {
+                using (var s = new ManagementObjectSearcher("SELECT InitialSize FROM Win32_PageFileSetting"))
+                    foreach (ManagementObject o in s.Get())
+                        if (Convert.ToInt64(o["InitialSize"], CultureInfo.InvariantCulture) >= 12000) return false;
+            }
+            catch { }
+            return true;
+        }
+
+        private void OfferPagefileSetupAsync()
+        {
+            Task.Run(() =>
+            {
+                double ram = ReadRamGb();
+                return ram > 0 && ram <= 16.5 && PagefileLooksSmall();
+            }).ContinueWith(t => Dispatcher.BeginInvoke(new Action(() =>
+            {
+                bool need = false;
+                try { need = t.Result; } catch { }
+                if (!need || _inSetup || _pagefileAsked) return;
+                _pagefileAsked = true;
+                SaveLauncherConfig();
+                if (ShowDialog("Мало оперативной памяти",
+                    "У вас 16 ГБ ОЗУ или меньше. Игра занимает 9–10 ГБ, и при маленьком файле подкачки Windows подвисает на доли секунды и секунды. Лаунчер может задать фиксированный файл подкачки 12–24 ГБ на SSD. Понадобятся права администратора и перезагрузка. Отменить можно кнопкой «Файл подкачки» в Опциях.",
+                    Glyph.Memory, T.Warn, "Настроить", "Не сейчас"))
+                    RunPagefileSetup(false);
+            })));
+        }
+
+        private void RunPagefileSetup(bool undo)
+        {
+            string script = Path.Combine(_rootDir, "tools", "SETUP-PAGEFILE.ps1");
+            if (!File.Exists(script))
+            {
+                Toast(Glyph.Warning, "Не найден tools\\SETUP-PAGEFILE.ps1", T.Warn);
+                return;
+            }
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + script + "\" -Yes" + (undo ? " -Undo" : ""),
+                    UseShellExecute = true
+                });
+                Toast(Glyph.Check, "Подтвердите запрос администратора, потом перезагрузите ПК", T.Accent);
+            }
+            catch (Exception ex) { Toast(Glyph.Warning, "Не удалось запустить: " + ex.Message, T.Warn); }
         }
 
         // ===================== CONFIG =====================
@@ -585,6 +656,7 @@ namespace BigAuraLauncher
                     else if (k == "detailed_logs") _detailedLogs = v == "1";
                     else if (k == "auto_pull_saves") _autoPullSaves = v != "0";
                     else if (k == "dismissed_update") _dismissedUpdateTag = v;
+                    else if (k == "pagefile_asked") _pagefileAsked = v == "1";
                 }
             }
             catch { }
@@ -603,6 +675,7 @@ namespace BigAuraLauncher
             sb.AppendLine("auto_pull_saves = " + (_autoPullSaves ? "1" : "0"));
             if (!string.IsNullOrEmpty(_dismissedUpdateTag))
                 sb.AppendLine("dismissed_update = " + _dismissedUpdateTag);
+            sb.AppendLine("pagefile_asked = " + (_pagefileAsked ? "1" : "0"));
             try { File.WriteAllText(_configIniPath, sb.ToString(), Encoding.UTF8); } catch { }
         }
 

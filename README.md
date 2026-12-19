@@ -45,6 +45,7 @@
 - `install.cmd`: консольный мастер, создаёт `PLAY.cmd` и ярлык
 - `PLAY-6GB-CLEANFAST.cmd`, `PLAY-4-6GB-TURBO.cmd`, `PLAY-GHETTO-60FPS.cmd`, `PLAY-8GB-1080P.cmd`, `PLAY-RTX-LAPTOP.cmd`, `PLAY-RTX-LAPTOP-LITE.cmd`: сразу нужный профиль
 - `PREPARE-SHADERS.cmd`: прогрев шейдеров
+- `SETUP-PAGEFILE.cmd`: файл подкачки под 16 ГБ ОЗУ и меньше (запрос администратора, потом перезагрузка); то же есть кнопкой в «Опциях»
 
 Мод `TrueKeys` в папке игры не затирается.
 

@@ -998,6 +998,16 @@ namespace BigAuraLauncher
             tool(Glyph.Save, "Папка сейвов", () => OpenFolder(Path.Combine(_dataDir, "7952987A", "saves")));
             tool(Glyph.FolderOpen, "Папка сборки", () => OpenFolder(_rootDir));
             tool(Glyph.Wand, "Мастер установки", () => ShowSetup(true));
+            tool(Glyph.Memory, "Файл подкачки (16 ГБ ОЗУ)", () =>
+            {
+                if (ShowDialog("Файл подкачки", "Задать фиксированный файл подкачки 12–24 ГБ на SSD (по объёму ОЗУ). Нужны права администратора и перезагрузка. Если ОЗУ больше 24 ГБ, ничего не изменится.", Glyph.Memory, T.Warn, "Настроить", "Отмена"))
+                    RunPagefileSetup(false);
+            });
+            tool(Glyph.Back, "Подкачка: вернуть Windows", () =>
+            {
+                if (ShowDialog("Вернуть файл подкачки", "Файл подкачки снова будет выбирать Windows. Нужны права администратора и перезагрузка.", Glyph.Memory, T.Warn, "Вернуть", "Отмена"))
+                    RunPagefileSetup(true);
+            });
             tool(Glyph.Refresh, "Проверить обновления", () => CheckForUpdatesAsync(true));
             tl.Children.Add(wrap);
             var tlCard = Ui.Card(tl, new Thickness(20, 18, 20, 10));
