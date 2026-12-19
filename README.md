@@ -22,6 +22,10 @@
 | **Turbo** | 4–6 ГБ: GTX 1650, RX 570/580 | `720p → 1080p`, ближе прорисовка | `15%` |
 | **Ghetto** | слабый ПК, FPS любой ценой | `367p → 1080p`, без теней от солнца и ламп | `10%` |
 | **Quality** | 8 ГБ и больше: RTX 3060 Ti, RX 6700 | `1080p` натив, текстуры `medium` | `50%` |
+| **RTX Laptop** | ноутбуки с RTX 4050 / 3050 / 2060, 6 ГБ | `720p → 1080p` через DLSS, свет и тени как в CleanFast | `35%` |
+| **RTX Laptop Lite** | то же, если CleanFast упирается в процессор | `626p → 1080p` через DLSS, без света по сетке | `20%` |
+
+> Ноутбук с RTX и FPS ниже 25? Скорее всего, упор в процессор, питание или ОЗУ, а не в видеокарту. Разбор и чек-лист для MSI и других: [docs/LAPTOP-RTX.md](docs/LAPTOP-RTX.md). Проверка ПК: `CHECK-MY-PC.cmd`, итог по логу: `SUMMARY-LAST-LOG.cmd`.
 
 > Миссии лучше проходить на CleanFast. В Ghetto машин почти нет, а персонажи в катсценах могут пропадать.
 
@@ -39,7 +43,7 @@
 <summary>Запуск без лаунчера, через .cmd</summary>
 
 - `install.cmd`: консольный мастер, создаёт `PLAY.cmd` и ярлык
-- `PLAY-6GB-CLEANFAST.cmd`, `PLAY-4-6GB-TURBO.cmd`, `PLAY-GHETTO-60FPS.cmd`, `PLAY-8GB-1080P.cmd`: сразу нужный профиль
+- `PLAY-6GB-CLEANFAST.cmd`, `PLAY-4-6GB-TURBO.cmd`, `PLAY-GHETTO-60FPS.cmd`, `PLAY-8GB-1080P.cmd`, `PLAY-RTX-LAPTOP.cmd`, `PLAY-RTX-LAPTOP-LITE.cmd`: сразу нужный профиль
 - `PREPARE-SHADERS.cmd`: прогрев шейдеров
 
 Мод `TrueKeys` в папке игры не затирается.

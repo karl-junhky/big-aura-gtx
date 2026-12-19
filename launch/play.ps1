@@ -44,7 +44,11 @@ param(
     [switch]$NoColdResidency,
     [switch]$HardwareRt,
     [switch]$Tuned39,
-    [switch]$Ghetto
+    [switch]$Ghetto,
+    [string]$Upscaler = '',
+    [string]$Cores = '',
+    [switch]$NoGrid,
+    [switch]$NoBgEcores
 )
 
 $ErrorActionPreference = 'Stop'
@@ -214,6 +218,14 @@ if ($Tuned39) {
     $env:LARP_SHADOW_FAR = '2'
     $env:LARP_GLASS_SHADE = '0.6'
 }
+if ($NoGrid) {
+    # RTX Laptop Lite: the scene-grid light costs CPU threads, the CPU is the limit there
+    foreach ($k in 'LARP_LIGHT_GRID', 'LARP_SHADOW_FAR', 'LARP_GLASS_SHADE') { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
+}
+# Optional: -Upscaler dlss|xess|fsr, -Cores fast|primary|title|free, -NoBgEcores (hybrid Intel CPUs)
+if ($Upscaler) { $env:LARP_UPSCALER = $Upscaler }
+if ($Cores) { $env:LARP_CORES = $Cores }
+if ($NoBgEcores) { $env:LARP_BG_ECORES = '0' }
 if ($Ghetto) {
     $env:LARP_GHETTO = '1'
     $env:LARP_GHETTO_SHADOWS = '1'

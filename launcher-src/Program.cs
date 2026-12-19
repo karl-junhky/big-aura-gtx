@@ -217,6 +217,42 @@ namespace BigAuraLauncher
                 },
                 new PresetProfile
                 {
+                    Id = "rtxlaptop",
+                    Title = "RTX Laptop",
+                    Subtitle = "RTX 4050 / 3050 / 2060 Laptop · 6 GB · Core i5/i7 H",
+                    Badge = "НОУТБУК",
+                    Glyph = BigAuraLauncher.Glyph.Chip,
+                    IniFile = "settings-rtx-laptop.ini",
+                    CmdFile = "PLAY-RTX-LAPTOP.cmd",
+                    Scale = 0.667,
+                    CardBudget = 4700, StreamBudget = 800, CardOver = 3, KeepSmall = 64, KeptMips = 32,
+                    CardCopiesMb = 192, TexBlock = 16, CopySlabMb = 2, CardHeapMb = 32, PipelineWorkers = 2,
+                    RenderText = "720p→1080p DLSS",
+                    CityText = "35%",
+                    WhySummary = "CleanFast под ноутбуки с RTX: та же чистая картинка, но апскейл через DLSS вместо FSR, бюджет видеопамяти с запасом под экран ноутбука и меньше толпы и трафика, чтобы разгрузить процессор. В логах такого ноутбука упор в CPU (prep 24–30 мс), а не в видеокарту.",
+                    Specs = new[] { "Рендер 1280×720 → 1080p (DLSS)", "CardBudget 4700 MB · Stream 800 MB", "Толпа 35% · трафик 35% · GI medium", "Свет по сетке сцены · дальние тени · лимит 40 FPS" },
+                    TipText = "Включите в MSI Center сценарий Extreme Performance, играйте от розетки и закройте браузер: у игры 9–10 GB в ОЗУ, на 16 GB остаётся меньше 1 GB. Разгон видеокарты тут почти ничего не даст, FPS держит процессор. Подробности: docs\\LAPTOP-RTX.md."
+                },
+                new PresetProfile
+                {
+                    Id = "rtxlite",
+                    Title = "RTX Laptop Lite",
+                    Subtitle = "То же, но легче для процессора",
+                    Badge = "БОЛЬШЕ FPS",
+                    Glyph = BigAuraLauncher.Glyph.Bolt,
+                    IniFile = "settings-rtx-laptop-lite.ini",
+                    CmdFile = "PLAY-RTX-LAPTOP-LITE.cmd",
+                    Scale = 0.58,
+                    CardBudget = 4700, StreamBudget = 700, CardOver = 3, KeepSmall = 64, KeptMips = 32,
+                    CardCopiesMb = 192, TexBlock = 16, CopySlabMb = 2, CardHeapMb = 32, PipelineWorkers = 2,
+                    RenderText = "625p→1080p DLSS",
+                    CityText = "20%",
+                    WhySummary = "Для случая, когда CleanFast всё равно упирается в процессор. Толпа и трафик 20%, без света по сетке (он тратит CPU-потоки), тени от солнца low, меньше обновлений текстур за кадр. Картинка чуть проще, но тени и свет остаются, как в CleanFast.",
+                    Specs = new[] { "Рендер 1114×626 → 1080p (DLSS)", "CardBudget 4700 MB · Stream 700 MB", "Толпа 20% · трафик 20% · lod_scale 0.5", "Без света по сетке · тени солнца low · лимит 40 FPS" },
+                    TipText = "Если и здесь FPS не растёт, дело в системе, а не в настройках игры: режим питания ноутбука, одноканальная ОЗУ, нехватка свободной памяти. Запустите CHECK-MY-PC.cmd и пришлите вывод."
+                },
+                new PresetProfile
+                {
                     Id = "quality",
                     Title = "Quality",
                     Subtitle = "8+ GB · RTX 3060 Ti / 4060+ / RX 6700+",
@@ -447,6 +483,9 @@ namespace BigAuraLauncher
             catch { }
 
             _vramGb = ReadVramGb();
+            bool rtxLaptop = gpus.Any(g => { string u = g.ToUpperInvariant(); return u.Contains("RTX") && (u.Contains("LAPTOP") || u.Contains("MAX-Q") || u.Contains("MOBILE")); });
+            if (rtxLaptop && _vramGb > 4.5 && _vramGb < 7.5 && (rec == null || rec == "quality"))
+                rec = "rtxlaptop";
             if (rec == null && _vramGb > 0)
             {
                 if (_vramGb >= 7.5) rec = "quality";
@@ -658,6 +697,7 @@ namespace BigAuraLauncher
             else if (_upscaler == "dlss") upscalerName = "DLSS";
             else if (_upscaler == "xess") upscalerName = "XeSS";
             else if (_upscaler == "off") upscalerName = "TAAU";
+            else if (_selectedPresetId == "rtxlaptop" || _selectedPresetId == "rtxlite") upscalerName = "DLSS";
             else upscalerName = "FSR";
         }
 
@@ -1435,6 +1475,8 @@ namespace BigAuraLauncher
                 env["LARP_UPSCALER_SCALE"] = p.Scale.ToString(inv);
             if (_upscaler != "auto")
                 env["LARP_UPSCALER"] = _upscaler;
+            else if (p.Id == "rtxlaptop" || p.Id == "rtxlite")
+                env["LARP_UPSCALER"] = "dlss";
             env["LARP_MEM_LOG"] = detailedLogs ? "1" : "0";
             env["LARP_CARD_TIMES"] = detailedLogs ? "1" : "0";
             env["LARP_FP16_FULL"] = "0";
@@ -1495,7 +1537,8 @@ namespace BigAuraLauncher
 
             // Same switches as launch\play.ps1 -Tuned39 / -Ghetto.
             bool ghetto = p.Id == "ghetto";
-            if (p.Id == "cleanfast" || ghetto)
+            bool rtxLaptop = p.Id == "rtxlaptop" || p.Id == "rtxlite";
+            if (p.Id == "cleanfast" || ghetto || rtxLaptop)
             {
                 foreach (string k in new[] { "LARP_SUN_TILE_PACK", "LARP_WATER_TAPS", "LARP_VRAM_FULL_PCT", "LARP_VRAM_GIVE_BACK", "LARP_COLD_RESIDENCY" })
                     env.Remove(k);
@@ -1508,7 +1551,7 @@ namespace BigAuraLauncher
                 env["LARP_HEAP_TIGHT"] = "1";
                 env["LARP_THIN_PRIORITY"] = "1";
             }
-            if (p.Id == "cleanfast")
+            if (p.Id == "cleanfast" || p.Id == "rtxlaptop")
             {
                 env["LARP_LIGHT_GRID"] = "1";
                 env["LARP_SHADOW_FAR"] = "2";
