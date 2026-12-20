@@ -435,10 +435,42 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
     }
 }
 
+/// `LARP_MAX_AHEAD=<1..3>`: the most presents let be in flight when a tick
+/// reads its input; 0 for off (unset, or anything else).
+fn max_ahead() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let n = std::env::var("LARP_MAX_AHEAD")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| (1..=3).contains(n))
+            .unwrap_or(0);
+        if n != 0 {
+            tracing::info!("frames-in-flight gate: on, at most {n} presents ahead");
+        }
+        n
+    })
+}
+
+/// Opt-in: the tick waits (after the driver's sleep) until at most
+/// `LARP_MAX_AHEAD` presents are in flight, so its input is not read ahead
+/// of a wait for the card. The time is the hitch line's `ahead_ms`.
+fn ahead_gate() {
+    let n = max_ahead();
+    if n == 0 {
+        return;
+    }
+    let waited = crate::host::wait_presents_ahead(n);
+    crate::host::note_hitch_us(crate::host::HITCH_AHEAD, waited.as_micros() as u64);
+}
+
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
-    let Some(api) = api() else { return };
+    let Some(api) = api() else {
+        ahead_gate();
+        return;
+    };
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
     {
@@ -458,6 +490,7 @@ pub fn tick_begin() {
         SLEPT_US.fetch_add(slept, Relaxed);
         LONGEST_US.fetch_max(slept, Relaxed);
     }
+    ahead_gate();
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
 }

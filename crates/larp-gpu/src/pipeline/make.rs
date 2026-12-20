@@ -31,7 +31,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -356,6 +356,151 @@ impl DropEvidence {
     }
 }
 
+/// A host pipeline made, or the answer that none can be made: a `OnceLock`
+/// whose made world geometry pipeline may be let go again ([`evict_idle`]).
+/// A reference [`Made::get`] gave stays valid for [`GRACE`] frames after the
+/// pipeline is let go: the box waits in [`GRAVE`] that long.
+struct Made(AtomicPtr<Option<HostPipeline>>);
+
+impl Made {
+    const fn new() -> Made {
+        Made(AtomicPtr::new(std::ptr::null_mut()))
+    }
+
+    fn get(&self) -> Option<&Option<HostPipeline>> {
+        let made = self.0.load(Ordering::Acquire);
+        // SAFETY: a pointer stored here is a box's, freed only when this
+        // cell is dropped or [`GRACE`] frames after [`Made::take`] took it.
+        unsafe { made.as_ref() }
+    }
+
+    fn set(&self, made: Option<HostPipeline>) -> Result<(), Option<HostPipeline>> {
+        let boxed = Box::into_raw(Box::new(made));
+        match self.0.compare_exchange(std::ptr::null_mut(), boxed, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Ok(()),
+            // SAFETY: the box made above, stored nowhere.
+            Err(_) => Err(*unsafe { Box::from_raw(boxed) }),
+        }
+    }
+
+    /// Takes the made pipeline out: not made again until it is.
+    fn take(&self) -> Option<Box<Option<HostPipeline>>> {
+        let made = self.0.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        // SAFETY: a box stored by [`Made::set`], now taken from the cell.
+        (!made.is_null()).then(|| unsafe { Box::from_raw(made) })
+    }
+}
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        let made = *self.0.get_mut();
+        if !made.is_null() {
+            // SAFETY: a box stored by [`Made::set`]; nothing else holds the cell.
+            drop(unsafe { Box::from_raw(made) });
+        }
+    }
+}
+
+// The driver's shader code heap. A host pipeline takes no card memory when
+// made, but its first use loads its code into the driver's code heap in card
+// memory, and a pipeline let go leaves its code's room there to be taken
+// again only by pipelines used later; the heap never gives memory back. On
+// an RTX 3060 Laptop (driver 621.47) 2000 small distinct compute pipelines,
+// once used, took 45 MB of it (22 KB each), 2000 of one shader 1 MB;
+// letting them go gave nothing back, but 2000 others used next took no more.
+// In game the memory no pool names rose from 228 MB in the menus to ~1000 MB
+// at world entry and then by ~32 MB steps to 1362 MB in 40 minutes, while
+// the pipelines made stayed about the same: the code of every pipeline ever
+// used stays. World geometry pipelines no draw has used for a while are let
+// go ([`evict_idle`]); those used later take their room, and the heap stops
+// growing. A pipeline let go is made again at its next use, from its blob on
+// disk, as at its first (world geometry draws do not wait for it).
+
+/// Frames a let-go pipeline's box waits before it is freed: what a
+/// reference [`Made::get`] gave may still be in use (a list recorded and
+/// translated on our threads); the pipeline's last lists hold it
+/// themselves (`HostList::keep`).
+const GRACE: u64 = 120;
+
+/// Pipelines let go, with the frame of it ([`evict_idle`]).
+struct Grave(Vec<(u64, Box<Option<HostPipeline>>)>);
+// SAFETY: D3D12 objects are free-threaded; the graphics state is only read.
+unsafe impl Send for Grave {}
+static GRAVE: Mutex<Grave> = Mutex::new(Grave(Vec::new()));
+
+/// World geometry pipelines let go since the start ([`evict_idle`]).
+static EVICTED: AtomicU64 = AtomicU64::new(0);
+
+/// World geometry pipelines let go since the start.
+pub(crate) fn evicted() -> u64 {
+    EVICTED.load(Ordering::Relaxed)
+}
+
+/// Host pipelines made again after [`evict_idle`] let them go.
+static REMADE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn remade() -> u64 {
+    REMADE.load(Ordering::Relaxed)
+}
+
+/// Lets go of the made world geometry pipelines (depth-tested, not lasting:
+/// [`Pending::is_async_geometry`]) no draw has used for `idle` frames, and
+/// frees those let go [`GRACE`] frames ago; how many it let go. Under the
+/// queue's lock, as [`start`] queues: an ask after finds it not queued and
+/// queues it again.
+pub(crate) fn evict_idle(frame: u64, idle: u64) -> u64 {
+    GRAVE.lock().unwrap_or_else(|e| e.into_inner()).0.retain(|&(at, _)| frame < at + GRACE);
+    if !workers() || frame < idle {
+        return 0;
+    }
+    let idle_since = |p: &Pending| {
+        matches!(p.made.get(), Some(Some(_)))
+            && p.asked.load(Ordering::Relaxed) != u64::MAX
+            && p.used.load(Ordering::Relaxed) + idle < frame
+            && p.evictions.load(Ordering::Relaxed) == 0
+            && p.is_async_geometry()
+    };
+    let candidates: Vec<Arc<Pending>> = {
+        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        shared.as_ref().map_or_else(Vec::new, |s| s.values().filter(|p| idle_since(p)).cloned().collect())
+    };
+    if candidates.is_empty() {
+        return 0;
+    }
+    let mut taken = Vec::new();
+    {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        for p in &candidates {
+            if p.queue_state.load(Ordering::Relaxed) == MAKING
+                && idle_since(p)
+                && let Some(made) = p.made.take()
+            {
+                p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                p.evictions.fetch_add(1, Ordering::Relaxed);
+                taken.push((frame, made));
+            }
+        }
+    }
+    let count = taken.len() as u64;
+    GRAVE.lock().unwrap_or_else(|e| e.into_inner()).0.extend(taken);
+    EVICTED.fetch_add(count, Ordering::Relaxed);
+    count
+}
+
+#[cfg(test)]
+#[test]
+fn a_made_cell_is_set_once_and_taken_back_to_unmade() {
+    let made = Made::new();
+    assert!(made.get().is_none());
+    assert!(made.set(None).is_ok());
+    assert!(matches!(made.get(), Some(None)));
+    assert!(made.set(None).is_err());
+    assert!(made.take().is_some());
+    assert!(made.get().is_none());
+    assert!(made.take().is_none());
+    assert!(made.set(None).is_ok());
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -364,7 +509,13 @@ pub(crate) struct Pending {
     owner: AtomicU64,
     /// Startup preload tier ([`TIER_NONE`]..=[`TIER_PREDICTED`]).
     preload_tier: AtomicU8,
-    made: OnceLock<Option<HostPipeline>>,
+    made: Made,
+    /// The last frame a draw or dispatch used it in ([`ready`]), for
+    /// [`evict_idle`].
+    used: AtomicU64,
+    /// How many times [`evict_idle`] let it go. One made again after that
+    /// came back to the frame: it is not let go again.
+    evictions: AtomicU32,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -423,7 +574,9 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             owner: AtomicU64::new(0),
             preload_tier: AtomicU8::new(tier),
-            made: OnceLock::new(),
+            made: Made::new(),
+            used: AtomicU64::new(0),
+            evictions: AtomicU32::new(0),
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -446,7 +599,9 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             owner: AtomicU64::new(0),
             preload_tier: AtomicU8::new(TIER_NONE),
-            made: OnceLock::new(),
+            made: Made::new(),
+            used: AtomicU64::new(0),
+            evictions: AtomicU32::new(0),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -626,6 +781,10 @@ impl Pending {
                 &KEPT_FOR_DRAWS
             };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            if made.is_some() && self.evictions.load(Ordering::Relaxed) > 0 {
+                REMADE.fetch_add(1, Ordering::Relaxed);
+            }
+            self.used.store(crate::frame::current(), Ordering::Relaxed);
             let _ = self.made.set(made);
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
             // that increments `DONE_WAITERS` before re-checking `self.made.get()`
@@ -957,6 +1116,10 @@ pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if let Some(made) = p.made.get() {
+        let now = crate::frame::current();
+        if p.used.load(Ordering::Relaxed) != now {
+            p.used.store(now, Ordering::Relaxed);
+        }
         if p.asked.load(Ordering::Relaxed) == u64::MAX {
             let frame = crate::frame::current();
             if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
@@ -1500,10 +1663,6 @@ impl CompileStarts {
 
 static HERE_STARTS: CompileStarts = CompileStarts(Mutex::new(Vec::new()));
 
-/// Makes `p` on this thread ([`claim`]ed): counted as a worker counts it,
-/// and the last one made says the queue ran out as a worker would (in one run
-/// title threads made the last ones of world entry, and the "all
-/// made" line after it never came).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     let active = drivercache::adaptive().then(|| HERE_STARTS.begin(Instant::now()));
@@ -1571,7 +1730,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         return;
     }
     let started = Instant::now();
-    if !p.computes() && claim(p) {
+    if !p.slow.load(Ordering::Relaxed) && !p.computes() && claim(p) {
         make_here(p);
     } else {
         bump(p);
@@ -2597,7 +2756,8 @@ impl Queue {
             self.tighter = super::MemoryLimit::tighter(sample);
         }
         let headroom = available.map(|(commit, phys)| commit.min(phys));
-        let next = self.bulk_limit.update(headroom);
+        // (recovery, below, sizes workers by the RAM that is really free)
+        let next = self.bulk_limit.update(available.map(throttle_headroom));
         if next != self.bulk_limit {
             self.bulk_limit = next;
             if let Some((commit, phys)) = available
@@ -3249,6 +3409,34 @@ pub(crate) fn avail_memory_headroom() -> Option<(u64, u64)> {
 const CRITICAL_BYTES: u64 = 1 << 30;
 const COMMIT_LOW_BYTES: u64 = 2 << 30;
 const RESUME_BYTES: u64 = 3 << 30;
+
+/// AURA: the free physical RAM under which bulk compilation is throttled:
+/// `LARP_COMPILE_RAM_LOW_MB` (default [`COMMIT_LOW_BYTES`]). A 16 GB PC with
+/// the game open sits near 2 GB free, so the default held it at two
+/// workers for the whole first compile.
+fn phys_low_bytes() -> u64 {
+    static LOW: OnceLock<u64> = OnceLock::new();
+    *LOW.get_or_init(|| {
+        std::env::var("LARP_COMPILE_RAM_LOW_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(COMMIT_LOW_BYTES, |mb| mb.clamp(256, 8192) << 20)
+    })
+}
+
+/// AURA: `phys` bytes of free physical RAM on the scale of [`BulkLimit`]'s
+/// thresholds, so that `low` ([`phys_low_bytes`], never 0) stands where
+/// [`COMMIT_LOW_BYTES`] does and the other thresholds keep their ratio to it.
+fn physical_headroom(phys: u64, low: u64) -> u64 {
+    u64::try_from(u128::from(phys) * u128::from(COMMIT_LOW_BYTES) / u128::from(low)).unwrap_or(u64::MAX)
+}
+
+/// The headroom [`BulkLimit`] judges a `(commit, physical)` sample by.
+pub(super) fn throttle_headroom((commit, phys): (u64, u64)) -> u64 {
+    commit.min(physical_headroom(phys, phys_low_bytes()))
+}
+
+/// The workers that keep compiling while memory headroom is low.
 const THROTTLED_WORKERS: usize = 2;
 
 struct StartupRecovery {
@@ -3714,6 +3902,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_lower_physical_ram_line_moves_the_throttle_thresholds_with_it() {
+        assert_eq!(physical_headroom(3 << 30, COMMIT_LOW_BYTES), 3 << 30);
+        let low = 512 << 20;
+        assert_eq!(BulkLimit::Full.update(Some(physical_headroom(low, low))), BulkLimit::Full);
+        assert_eq!(BulkLimit::Full.update(Some(physical_headroom(low - 1, low))), BulkLimit::Low);
+        assert_eq!(BulkLimit::Full.update(Some(physical_headroom(low / 2 - 1, low))), BulkLimit::Critical);
+    }
+
+    #[test]
     fn world_wait_is_bounded_and_marks_slow() {
         let p = Arc::new(Pending::new(vec![test_shader("pixel", "0123456789abcdef")], None));
         assert_eq!(worker_wait_limit(&p, false), Some(Duration::from_secs(4)));
@@ -3723,8 +3920,6 @@ mod tests {
         assert!(started.elapsed() >= bound);
         assert!(p.slow.load(Ordering::Relaxed));
         assert!(p.made.get().is_none());
-        // A second request must leave the slow job for a worker, even if
-        // it could otherwise be claimed for synchronous compilation.
         p.queue_state.store(REQUESTED, Ordering::Relaxed);
         wait_until_ready(&p, 43);
         assert_eq!(p.queue_state.load(Ordering::Relaxed), REQUESTED);
@@ -3753,7 +3948,6 @@ mod tests {
         phases.during(|| {
             let limit = worker_wait_limit(&p, phases.enabled(false));
             assert_eq!(limit, None);
-            // The waiter must stay until publication, even after a spurious wake.
             std::thread::scope(|scope| {
                 let waiter = scope.spawn(|| {
                     let now = Instant::now();
@@ -4248,6 +4442,8 @@ mod tests {
             hash: hash.to_owned(),
             cull: false,
             container: Vec::new(),
+            ambient: None,
+            lighting: crate::ambient::Parts::default(),
             builder_spilled: OnceLock::new(),
             compile_started: Default::default(),
             translated: OnceLock::new(),

@@ -243,6 +243,81 @@ fn ready() -> Option<&'static Ready> {
         .as_ref()
 }
 
+/// Whether the title's rays can find anything (`crate::ambient`, `crate::mirror`): only with
+/// host structures. Under `LARP_SOFT_RT` the walks run on no structure and every ray misses.
+pub(crate) fn rays_found() -> bool {
+    made().is_some()
+}
+
+/// Whether the scene's grid is made from the title's structures (`crate::rtproxy`).
+fn grid_wanted() -> bool {
+    crate::ambient::chosen()
+}
+
+/// Gives the grid's thread the `count` descriptions at `descs` (`stride` bytes apart, the
+/// destination first, the inputs at +8) of a build or a rehydrate call that makes nothing here.
+fn grid_note(count: u64, descs: u64, stride: u64) {
+    if !grid_wanted() || descs == 0 {
+        return;
+    }
+    for i in 0..count {
+        let d = descs + i * stride;
+        if let Some(dest) = read::<u64>(d).filter(|&a| a != 0) {
+            grid_send(dest, d + 8);
+        }
+    }
+}
+
+/// The structure at `dest` (inputs at `inputs`) as the title describes it: a bottom level's
+/// geometries (title addresses, the transforms read now), or a top level's instance array
+/// copied now (at most every [`crate::rtproxy::top_every_ms`]).
+fn grid_send(dest: u64, inputs: u64) {
+    let Ok(h) = header(inputs) else { return };
+    if h.count == 0 {
+        return;
+    }
+    if h.top {
+        static LAST_MS: AtomicU64 = AtomicU64::new(0);
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+        let last = LAST_MS.load(Ordering::Relaxed);
+        if last != 0 && now - last < crate::rtproxy::top_every_ms() {
+            return;
+        }
+        LAST_MS.store(now, Ordering::Relaxed);
+        let count = h.count.min(1 << 16) as usize;
+        let mut instances = vec![[0u32; 16]; count];
+        // SAFETY: plain data of that many bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(instances.as_mut_ptr().cast::<u8>(), count * 64) };
+        if crate::host::read_title(h.descs as *const u8, bytes) {
+            crate::rtproxy::top(instances);
+        }
+        return;
+    }
+    let mut geos = Vec::new();
+    for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
+        let Ok(d) = describe(h.descs + i * 56, 0) else { continue };
+        let transform = (d.transform != 0)
+            .then(|| read::<[u32; 12]>(d.transform))
+            .flatten()
+            .map(|m| m.map(f32::from_bits));
+        geos.push(crate::rtproxy::Geo {
+            vb: d.vb,
+            vformat: d.vertex_format,
+            stride: d.stride,
+            vertices: d.vertices,
+            ib: d.ib,
+            iformat: d.index_format,
+            indices: d.indices,
+            swap: d.swap,
+            transform,
+        });
+    }
+    if !geos.is_empty() {
+        crate::rtproxy::bottom(dest, geos);
+    }
+}
+
 /// [`Ready`] if it is made, without making it.
 fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
@@ -2218,6 +2293,9 @@ fn ended(_at: u64, gone: Option<Displaced>) {
 /// locks are taken in MAP -> HEAP_SLOTS order. Retirement and resource drops
 /// happen outside both locks. Neither is held when acquiring the pager's locks.
 pub(crate) fn released(at: usize, len: usize) {
+    if len != 0 && grid_wanted() && made().is_none() {
+        crate::rtproxy::released(at as u64, at as u64 + len as u64);
+    }
     if made().is_none() || len == 0 {
         return;
     }
@@ -2317,6 +2395,16 @@ fn drop_unbuilt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| drop_unbuilt_for(
         larp_shader::emit::host_is_amd(),
+        std::env::var("LARP_DROP_UNBUILT_RT").ok().as_deref(),
+    ))
+}
+
+/// [`drop_unbuilt`] for a program's own walks ([`walks_unbuilt`]). With AURA's software
+/// ray tracing the Radeon default is to run them; `LARP_DROP_UNBUILT_RT=1` still drops them.
+fn drop_unbuilt_walks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| drop_unbuilt_for(
+        larp_shader::emit::host_is_amd() && !larp_shader::soft_rt() && !larp_shader::soft_rt_miss(),
         std::env::var("LARP_DROP_UNBUILT_RT").ok().as_deref(),
     ))
 }
@@ -2640,6 +2728,9 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
 ///
 /// Without host ray tracing nothing here was made, and the title's function runs.
 pub(crate) fn freed(at: u64) -> bool {
+    if at != 0 && grid_wanted() && made().is_none() {
+        crate::rtproxy::freed(at);
+    }
     if at == 0 || made().is_none() {
         return true;
     }
@@ -3184,8 +3275,11 @@ pub(crate) fn walks_bound(hash: &str) {
 /// device removed 0x887A0006 in 6d7fe7745ab9c6d8 (RaytraceVBuffer_..._WithFar) right after
 /// this program was said (2026-12-12). Its effect is lost either way: what it would have
 /// traced is not there.
+///
+/// AURA: in software ray tracing (`LARP_SOFT_RT`, `LARP_SOFT_RT_MISS`) these walks are
+/// what traces, so they run on Radeon too ([`drop_unbuilt_walks`]).
 pub(crate) fn walks_unbuilt(hash: &str) -> bool {
-    let run = !drop_unbuilt();
+    let run = !drop_unbuilt_walks();
     if !run {
         dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
     } else {
@@ -3293,7 +3387,10 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         answer_off(list, count, descs as u64);
         return;
     }
-    let Some(ready) = ready() else { return };
+    let Some(ready) = ready() else {
+        grid_note(count, descs as u64, 80);
+        return;
+    };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
@@ -3482,7 +3579,10 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         ready();
         return;
     }
-    let Some(ready) = ready() else { return };
+    let Some(ready) = ready() else {
+        grid_note(u64::from(count.min(4096)), descs as u64, 48);
+        return;
+    };
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
@@ -3523,7 +3623,12 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         ready();
         return;
     }
-    let Some(ready) = ready() else { return };
+    let Some(ready) = ready() else {
+        if grid_wanted() {
+            crate::rtproxy::copied(dest, source);
+        }
+        return;
+    };
     const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
     const CLONE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE.0 as u32;
     C[C_CALL_COPIES].fetch_add(1, Ordering::Relaxed);

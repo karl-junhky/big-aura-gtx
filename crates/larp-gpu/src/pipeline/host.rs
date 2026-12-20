@@ -568,6 +568,7 @@ fn zero_gs_rect_eligible(vs_hash: &str, vs_replaced: bool, vs_dxil: &[u8], ps_dx
 
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
+    pub(crate) bind_shape: super::bind_shape::BindShape,
     pub(crate) shader: Arc<Shader>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
@@ -867,6 +868,7 @@ impl BindTrace {
 }
 
 pub(crate) struct HostPipeline {
+    pub(crate) bind_needs: super::bind_shape::BindNeeds,
     pub(crate) bind_trace: Option<Box<BindTrace>>,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -904,6 +906,8 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Its shading rate under `LARP_VRS` (`crate::vrs`), found at its first draw.
+    pub(crate) vrs: std::sync::OnceLock<u8>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
 }
@@ -1103,6 +1107,7 @@ impl HostPipeline {
             let stage_fallback =
                 fallback && !quad && !lean && shader.translated().is_some_and(|t| t.replaced);
             let mut stage = Stage {
+                bind_shape: super::bind_shape::BindShape::EMPTY,
                 shader: shader.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
@@ -1483,8 +1488,21 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
+            stage.bind_shape = super::bind_shape::BindShape::new(
+                stage.plan.lists,
+                stage.promoted_srvs.len(),
+                stage.promoted_table_srvs.len(),
+                stage.promoted_bundle.is_some(),
+                !stage.promoted_table_uavs.is_empty() || stage.promoted_uav_bundle.is_some(),
+                stage.promoted_cbvs.len(),
+                stage.promoted_srvs.iter().map(|a| a.1)
+                    .chain(stage.promoted_table_srvs.iter().map(|a| a.1))
+                    .chain(stage.promoted_bundle.iter().flat_map(|b| b.entries.iter().map(|a| a.2)))
+                    .chain(stage.promoted_cbvs.iter().map(|a| a.0)),
+            );
             bound.push(stage);
         }
+        let bind_needs = bound.iter().fold(super::bind_shape::BindNeeds::default(), |a, s| a.merge(s.bind_shape.needs));
         let has_pixel = stages.iter().any(|&(_, vis, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
         let zero_gs_rect = compute.is_none()
             && mesh.is_none()
@@ -1625,6 +1643,7 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
+                bind_needs,
                 bind_trace: BindTrace::new(name),
                 compute: true,
                 mesh: false,
@@ -1643,6 +1662,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                vrs: std::sync::OnceLock::new(),
                 group_base,
             });
         }
@@ -1692,6 +1712,7 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
+                bind_needs,
                 bind_trace: BindTrace::new(name),
                 compute: false,
                 mesh: true,
@@ -1710,6 +1731,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                vrs: std::sync::OnceLock::new(),
                 group_base: None,
             });
         }
@@ -1840,6 +1862,7 @@ impl HostPipeline {
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
+            bind_needs,
             bind_trace: BindTrace::new(blob),
             compute: false,
             mesh: false,
@@ -1863,6 +1886,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            vrs: std::sync::OnceLock::new(),
             group_base: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
@@ -2330,6 +2354,8 @@ mod tests {
             hash: hash.to_owned(),
             cull: false,
             container: Vec::new(),
+            ambient: None,
+            lighting: crate::ambient::Parts::default(),
             builder_spilled: OnceLock::new(),
             compile_started: Default::default(),
             translated: OnceLock::new(),

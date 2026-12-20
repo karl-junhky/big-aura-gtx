@@ -384,6 +384,24 @@ pub(crate) fn resolve_subresource_layout(
     Some(layout)
 }
 
+/// The barrier that initialises every subresource of `texture`, a texture
+/// placed in the alias pool's heap and not used yet, in host layout `layout`,
+/// the one it was made in: from the undefined layout with the discard flag
+/// (`crate::poolheap::init_on`). From clancy-larp 6944a2d (ka1qux), GPL-3.0.
+pub(crate) fn discard_whole(texture: &ID3D12Resource, layout: u32) -> Texture {
+    use windows::core::Interface;
+    // D3D12_TEXTURE_BARRIER_FLAG_DISCARD (d3d12.h).
+    const DISCARD: u32 = 0x1;
+    Texture {
+        sync: [SYNC_NONE, SYNC_ALL],
+        access: [ACCESS_NO_ACCESS, ACCESS_COMMON],
+        layout: [LAYOUT_UNDEFINED, layout],
+        resource: texture.as_raw(),
+        sub: WHOLE,
+        flags: DISCARD,
+    }
+}
+
 /// The texture barriers that take host texture `texture` of a title
 /// texture, at a submission (ahead of or behind its lists: the layouts it
 /// has are those of the lists submitted, `HostTexture::layouts`), to a
@@ -1328,6 +1346,8 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
 /// A wait of the layer's own: what follows it, and why.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
+    /// Between the ambient stand-in's passes (`crate::ambient_rdna1`, AURA).
+    AmbientUav,
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
@@ -1356,6 +1376,10 @@ impl Wait {
     /// it), so such a wait names what follows by its sync.
     fn global(self) -> Global {
         match self {
+            Wait::AmbientUav => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            },
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
@@ -1367,6 +1391,7 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn name(self) -> &'static str {
         match self {
+            Wait::AmbientUav => "ambient light UAV",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
@@ -1377,6 +1402,7 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn site(self) -> usize {
         match self {
+            Wait::AmbientUav => stats::SITE_CLAMP_AFTER,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
@@ -1410,17 +1436,6 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
     record_buffers(list, &[barrier]);
 }
 
-fn record_buffers(list: &HostList, barriers: &[Buffer]) {
-    let group = D3D12_BARRIER_GROUP {
-        Type: D3D12_BARRIER_TYPE_BUFFER,
-        NumBarriers: barriers.len() as u32,
-        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: barriers.as_ptr().cast() },
-    };
-    // SAFETY: Buffer matches D3D12_BUFFER_BARRIER. Callers hold the
-    // resources and the slice through this call on an open list.
-    unsafe { list.list7.Barrier(&[group]) };
-}
-
 fn card_copy_barriers_before(
     compute: bool,
     src: Option<*mut core::ffi::c_void>,
@@ -1432,7 +1447,7 @@ fn card_copy_barriers_before(
     // requires SYNC_DRAW on direct lists in addition to shader/compute stages.
     let dst_read_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_DRAW | SYNC_ALL_SHADING };
     // Scope source waits strictly to GPU buffer writers (UAV shaders, ClearUAV,
-    // prior copies), never SYNC_ALL / ACCESS_COMMON, which drains graphics
+    // prior copies) — never SYNC_ALL / ACCESS_COMMON, which drains graphics
     // RTV/DSV/OM/RT stages and flushes all caches on every snapshot copy.
     let writer_sync = shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
     let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
@@ -1502,12 +1517,6 @@ fn card_copy_barriers_after(
 /// Scoped enhanced buffer barriers before copying a GPU shadow into the list's
 /// private `card_constants` slab (`HostList::card_constants_at` /
 /// `HostList::card_srv_padded`).
-///
-/// Legacy `D3D12_RESOURCE_BARRIER_TYPE_UAV` only synchronizes UAV <-> UAV and
-/// does not establish `SYNC_COPY` / `ACCESS_COPY_SOURCE` visibility after a
-/// compute UAV write or enhanced `ALL_SHADING` barrier. Leaving
-/// `indirect_epoch` and `synced_twin` untouched preserves cached snapshots and
-/// depth-twin sync proofs across private slab copies.
 pub(crate) fn card_copy_before(
     list: &HostList,
     src: Option<&ID3D12Resource>,
@@ -1527,7 +1536,7 @@ pub(crate) fn card_copy_before(
 
 /// Scoped enhanced buffer barriers after copying into the list's private
 /// `card_constants` slab: makes the slab readable as a CBV/SRV and releases
-/// the shadow source from `SYNC_COPY` before subsequent GPU writes.
+/// the shadow source from `SYNC_COPY` for subsequent GPU buffer writers.
 pub(crate) fn card_copy_after(
     list: &HostList,
     src: Option<&ID3D12Resource>,
@@ -1539,6 +1548,17 @@ pub(crate) fn card_copy_after(
         dst.as_raw(),
     );
     record_buffers(list, &barriers[..count]);
+}
+
+fn record_buffers(list: &HostList, barriers: &[Buffer]) {
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: barriers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: barriers.as_ptr().cast() },
+    };
+    // SAFETY: Buffer matches D3D12_BUFFER_BARRIER. Callers hold the
+    // resources and the slice through this call on an open list.
+    unsafe { list.list7.Barrier(&[group]) };
 }
 
 /// Only the copy side is known. Keep ALL/COMMON on the other side so
@@ -2036,6 +2056,55 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
     };
     let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
     title_groups(list, 1, std::ptr::from_ref(&group).cast());
+}
+
+/// Whether a title `ResourceBarrier` call's legacy texture transitions are recorded
+/// as one group ([`title_transitions`]); `LARP_BARRIER_BATCH=0` records them one by one.
+pub(crate) fn batch_transitions() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("LARP_BARRIER_BATCH").as_deref().map(str::trim), Ok("0" | "off" | "false")))
+}
+
+/// The legacy transitions of one title `ResourceBarrier` call, each
+/// `(resource, subresource, before, after)` as [`title_transition`] takes
+/// them, recorded as one group: one `Barrier` call where one a transition
+/// drained the card once each (zentros/larp-performance bec77091b, larpcity/larp#2112).
+/// A resource and subresource named again starts another group, so a
+/// call's chain of transitions of one subresource keeps its order.
+pub(crate) fn title_transitions(list: &HostList, transitions: &[(usize, u32, u32, u32)]) {
+    match transitions {
+        [] => return,
+        &[(resource, subresource, before, after)] => return title_transition(list, resource, subresource, before, after),
+        _ => {}
+    }
+    let mut records: Vec<TextureRecord> = Vec::with_capacity(transitions.len());
+    let flush = |records: &mut Vec<TextureRecord>| {
+        if records.is_empty() {
+            return;
+        }
+        let group = Group { kind: GROUP_TEXTURE, count: records.len() as u32, records: records.as_ptr().cast() };
+        title_groups(list, 1, std::ptr::from_ref(&group).cast());
+        records.clear();
+    };
+    for &(resource, subresource, before, after) in transitions {
+        let overlaps = records.iter().any(|r| {
+            r.resource == resource
+                && (r.sub[0] == subresource || r.sub[0] == ALL_SUBRESOURCES || subresource == ALL_SUBRESOURCES)
+        });
+        if overlaps {
+            flush(&mut records);
+        }
+        records.push(TextureRecord {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+            layout: [state_layout(before), state_layout(after)],
+            resource,
+            sub: [subresource, 0, 0, 0, 0, 0],
+            flags: 0,
+            _pad: 0,
+        });
+    }
+    flush(&mut records);
 }
 
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
@@ -3413,8 +3482,6 @@ mod copy_source_layout_tests {
         let src = 0x1000usize as *mut core::ffi::c_void;
         let dst = 0x2000usize as *mut core::ffi::c_void;
         let readable = (D3D12_BARRIER_ACCESS_CONSTANT_BUFFER | D3D12_BARRIER_ACCESS_SHADER_RESOURCE).0 as u32;
-        // Anchor the 4-byte UAV counter and DATA_STATIC_WHILE_SET_AT_EXECUTE
-        // descriptor scopes to the SDK independently of the local bit constants.
         let writer_access = (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST).0 as u32;
         let shading = D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32;
         let dispatch = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
@@ -3427,14 +3494,12 @@ mod copy_source_layout_tests {
         ] {
             let expected_writer_sync = expected_shader_sync | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32 | SYNC_COPY;
 
-            // Fresh slab + GPU shadow source: scoped buffer-writer -> COPY/COPY_SOURCE (no SYNC_ALL).
             let (before, n) = card_copy_barriers_before(compute, Some(src), dst, false);
             assert_eq!(n, 1);
             assert_eq!(before[0].resource, src);
             assert_eq!(before[0].sync, [expected_writer_sync, SYNC_COPY]);
             assert_eq!(before[0].access, [writer_access, ACCESS_COPY_SOURCE]);
 
-            // Already-readable slab + GPU shadow source: both dst and src synchronized without SYNC_ALL.
             let (before, n) = card_copy_barriers_before(compute, Some(src), dst, true);
             assert_eq!(n, 2);
             assert_eq!(before[0].resource, dst);
@@ -3444,7 +3509,6 @@ mod copy_source_layout_tests {
             assert_eq!(before[1].sync, [expected_writer_sync, SYNC_COPY]);
             assert_eq!(before[1].access, [writer_access, ACCESS_COPY_SOURCE]);
 
-            // Zero-pad-only fill (no shadow source): nothing before on fresh slab, only dst on reused slab.
             assert_eq!(card_copy_barriers_before(compute, None, dst, false).1, 0);
             let (before, n) = card_copy_barriers_before(compute, None, dst, true);
             assert_eq!(n, 1);
@@ -3452,7 +3516,6 @@ mod copy_source_layout_tests {
             assert_eq!(before[0].sync, [expected_dst_read_sync, SYNC_COPY]);
             assert_eq!(before[0].access, [readable, ACCESS_COPY_DEST]);
 
-            // After copy with shadow source: dst becomes readable and src gets WAR barrier for GPU buffer writers only.
             let (after, n) = card_copy_barriers_after(compute, Some(src), dst);
             assert_eq!(n, 2);
             assert_eq!(after[0].resource, dst);

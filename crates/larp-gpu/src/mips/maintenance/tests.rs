@@ -224,6 +224,10 @@ fn calm_compaction_slices_and_submission_deadline_bound_work_and_allow_concurren
     assert_eq!(calm.max_bytes, COMPACT_CALM_BYTES);
     assert!(calm.deadline.is_none());
 
+    let paced = Limits::paced(Caller::Worker);
+    assert_eq!((paced.max_textures, paced.max_bytes), (COMPACT_PACED_TEXTURES, COMPACT_PACED_BYTES));
+    assert!(paced.deadline.is_none() && Limits::paced(Caller::Submission).deadline.is_some());
+
     let pressure = Limits::for_pass(
         Caller::Submission,
         Pressure {

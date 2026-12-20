@@ -149,7 +149,13 @@ impl Figures {
     /// textures of the next frames take with no heap made. A sixteenth of
     /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        // On a small card a thirty-second, from 128 MB: there the sixteenth stood free
+        // beside a stream pool that stood full (larpcity/larp#3630, via poor-larp 0d5aae53).
+        if small_card() {
+            (self.budget / 32).clamp(128 << 20, RESERVE_MOST)
+        } else {
+            (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        }
     }
 }
 
@@ -221,6 +227,47 @@ pub(crate) fn fresh_figures() -> Option<Figures> {
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     look().0
+}
+
+/// The budget under which the card counts as small ([`small_card`]).
+const SMALL_UNDER: u64 = 6 << 30;
+
+/// Whether the card's budget (the launch's `--card-budget` where lower) is under
+/// [`SMALL_UNDER`] (4 and 6 GB cards): the layer's own copies and spares are bounded
+/// tighter there. Decided by the first figures and kept for the run;
+/// `LARP_SMALL_CARD=1` or `0` says it whatever the card.
+pub(crate) fn small_card() -> bool {
+    static SMALL_ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| match std::env::var("LARP_SMALL_CARD").as_deref().map(str::trim) {
+            Ok("1" | "on") => Some(true),
+            Ok("0" | "off") => Some(false),
+            _ => None,
+        });
+    static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    SMALL_ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
+        Some(&small) => small,
+        // A unit test's figures are its own, whatever card the machine has.
+        None if cfg!(test) => false,
+        // Not through `look`: this is asked with LOOK held (`placement_cap`).
+        None => match crate::host::host().and_then(|h| h.video_memory()) {
+            Some([system, ..]) => *BY_BUDGET.get_or_init(|| {
+                let asked = ASKED.load(Relaxed);
+                let budget = if asked == 0 { system } else { system.min(asked) };
+                let small = budget < SMALL_UNDER;
+                tracing::info!(small, budget_mb = budget >> 20, "card memory: small-card bounds for the layer's own copies");
+                small
+            }),
+            None => false,
+        },
+    })
+}
+
+/// `most` bytes, or the budget over `divisor` on a small card if that is less.
+pub(crate) fn bounded(most: u64, divisor: u64) -> u64 {
+    if !small_card() {
+        return most;
+    }
+    figures().map_or(most, |f| most.min(f.budget / divisor.max(1)))
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -322,6 +369,12 @@ pub(crate) struct Pressure {
     bounces: u32,
     /// Frames since the last lowering (saturating).
     since_lower: u32,
+    /// The level the card past its target but within budget asks for: [`CARD_OVER_MOST`],
+    /// or [`SMALL_CARD_OVER_MOST`] on a card under [`SMALL_CARD`] ([`card_over_most`]).
+    card_most: u32,
+    /// The level the card past its budget asks for: [`MOST_PRESSURE`], or
+    /// [`SMALL_CARD_OVER_MOST`] on a card under [`SMALL_CARD`].
+    over_most: u32,
 }
 
 /// One frame's figures for [`Pressure::step`].
@@ -340,6 +393,40 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 /// The most the card past its target but within budget asks for (far and middle
 /// bands thinned, the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
+/// AURA: on a card under [`SMALL_CARD`] the card past its target raises the pressure one
+/// level further (the near band thinned by one level too). At level 2 a 6 GB GTX 1660 stayed
+/// past its budget for a whole session (5.2-5.4 GB used against 5.18, 1.3 GB of the
+/// process's memory in shared system memory), and what Windows moves out to system memory
+/// is read over PCIe: the game stopped for 150 ms to over a second about every twenty
+/// seconds while walking or driving. At the render sizes such a card runs (960x544 and the
+/// like) the near textures' finest level is seldom sampled.
+const SMALL_CARD_OVER_MOST: u32 = 3;
+const SMALL_CARD: u64 = 7 << 30;
+
+/// [`Pressure::card_most`] and [`Pressure::over_most`] for this card. A small card stops
+/// at [`SMALL_CARD_OVER_MOST`] past its target and past its budget alike: the last level
+/// takes two levels off the nearest textures, and such a card is often past its budget
+/// for a whole session. `LARP_CARD_OVER_MOST` (2 to 4) sets both.
+fn card_over_most() -> (u32, u32) {
+    static MOST: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let asked = std::env::var("LARP_CARD_OVER_MOST").ok().and_then(|v| v.trim().parse::<u32>().ok());
+        let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+        card_asks(asked, physical)
+    })
+}
+
+/// [`card_over_most`] from the level asked for and the card's own memory (0: unknown).
+fn card_asks(asked: Option<u32>, physical: u64) -> (u32, u32) {
+    if let Some(n) = asked {
+        let n = n.clamp(CARD_OVER_MOST, MOST_PRESSURE);
+        (n, n)
+    } else if physical != 0 && physical < SMALL_CARD {
+        (SMALL_CARD_OVER_MOST, SMALL_CARD_OVER_MOST)
+    } else {
+        (CARD_OVER_MOST, MOST_PRESSURE)
+    }
+}
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 450;
 const BOUNCE_FRAMES: u32 = 300;
@@ -353,14 +440,28 @@ impl Default for Pressure {
 
 impl Pressure {
     /// At level 0, with no lowering behind it.
-    const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
+    const NEW: Pressure = Pressure {
+        level: 0,
+        hot: 0,
+        calm: 0,
+        bounces: 0,
+        since_lower: u32::MAX,
+        card_most: CARD_OVER_MOST,
+        over_most: MOST_PRESSURE,
+    };
 
     /// Steps by one frame's figures; the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
         // Use the same floor for raising and recovery. A return to the
         // margin allows levels 4 and 3 to unwind while still holding 2.
-        let floor = if s.refused > 0 { MOST_PRESSURE } else { s.card_floor };
+        // AURA: the card's two asks are bounded per card ([`card_over_most`]).
+        let card_floor = match s.card_floor {
+            CARD_OVER_MOST => self.card_most,
+            MOST_PRESSURE => self.over_most,
+            other => other,
+        };
+        let floor = if s.refused > 0 { MOST_PRESSURE } else { card_floor };
         if self.level < floor {
             self.calm = 0;
             self.hot += 1;
@@ -469,6 +570,15 @@ pub(crate) fn pressure_tick(frame: u64) {
     let Ok(mut g) = PRESSURE.try_lock() else { return };
     let Some((budget_total, space_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let (p, seen, window) = &mut *g;
+    (p.card_most, p.over_most) = card_over_most();
+    // World geometry pipelines no draw used for a while let go, so the driver's
+    // code heap takes the room of their code for the next ones
+    // (`crate::pipeline::make::evict_idle`, MrHumanRebel/vodka 39c213cc + f6e8d2c9):
+    // after 3 minutes unused, after 1 near the card's target. LARP_PIPELINE_EVICT=0: never.
+    if frame.is_multiple_of(EVICT_EVERY) && evict_on() {
+        let near = card.is_some_and(|f| f.used + EVICT_NEAR > f.target());
+        crate::pipeline::evict_idle(frame, if near { EVICT_IDLE_NEAR } else { EVICT_IDLE });
+    }
     let delta = seen.sample(budget_total, space_total);
     let refused = delta.budget.saturating_add(delta.space);
     // Without a usable budget, keep the pool size and count real refusals.
@@ -511,6 +621,19 @@ fn texture_heap_room() -> u64 {
 /// Frames between two [`summary`] lines (about half a minute at 30).
 const SUMMARY_FRAMES: u64 = 900;
 
+/// Frames between two looks for idle world geometry pipelines (10 s at 30).
+const EVICT_EVERY: u64 = 300;
+/// Frames unused before a world geometry pipeline is let go (3 min at 30).
+const EVICT_IDLE: u64 = 5400;
+/// As [`EVICT_IDLE`], with the card within [`EVICT_NEAR`] of its target.
+const EVICT_IDLE_NEAR: u64 = 1800;
+const EVICT_NEAR: u64 = 256 << 20;
+
+fn evict_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("LARP_PIPELINE_EVICT").as_deref().map(str::trim), Ok("0" | "off" | "false")))
+}
+
 // Adapted from readmet3xt-lab/Beer-by-Foxhound 8605958 (GPL-3.0-or-later).
 // Sample only for the periodic summary. Missing counters must not look like
 // zero headroom when a query is unsupported.
@@ -548,6 +671,11 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         .zip(crate::texheap::bytes())
         .map_or((0, 0), |([_, pooled, all], [_, taken])| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
     let [moved, moved_bytes, dropped, no_room] = crate::mips::compacted();
+    let [moved_frames, moved_most] = crate::mips::moved_bursts();
+    let [buffers, small, geometry] = crate::heaps::card_heaps();
+    // Heaps made less heaps let go tells churn; the PC's memory shared with the card, what was paged out.
+    let [_, _, _, heaps_held, heaps_released] = crate::heaps::counts();
+    let paged = crate::host::host().and_then(|h| h.video_memory()).map_or(0, |m| m[3]);
     let a = crate::hostmem::now();
     let pools = a
         .largest(crate::hostmem::Place::Card)
@@ -582,6 +710,19 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         moved_mb = mb(moved_bytes),
         dropped,
         no_room,
+        // Frames of the interval that moved textures, and the most moved in one.
+        moved_frames,
+        moved_most,
+        buffer_heaps_mb = buffers[0],
+        buffer_heaps_free_mb = buffers[1],
+        geometry_heaps_mb = geometry[0],
+        geometry_heaps_free_mb = geometry[1],
+        small_heaps_mb = small[0],
+        small_heaps_free_mb = small[1],
+        heaps_held,
+        heaps_released,
+        os_budget_mb = mb(f.system),
+        pc_shared_mb = mb(paged),
         pool_mb = mb(pool),
         pool_budget_mb = mb(pool_budget),
         refused,
@@ -589,6 +730,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
+        pipelines_evicted = crate::pipeline::evicted(),
+        pipelines_remade = crate::pipeline::remade(),
         "card memory summary"
     );
     #[cfg(feature = "diagnostics")]
@@ -599,6 +742,118 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
 /// (LarpCity PR #5691.)
 pub fn pressure_level() -> u32 {
     PRESSURE_LEVEL.load(Relaxed) as u32
+}
+
+fn give_back_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_VRAM_GIVE_BACK").ok().is_none_or(|v| v.trim() != "0");
+        tracing::info!(
+            on,
+            "card memory: cold buffer & texture give-back {} (LARP_VRAM_GIVE_BACK=0 off)",
+            if on { "active near target/budget" } else { "off" }
+        );
+        on
+    })
+}
+
+fn full_pct() -> u64 {
+    static PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PCT.get_or_init(|| {
+        std::env::var("LARP_VRAM_FULL_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| (70..=99).contains(v))
+            .unwrap_or(86)
+    })
+}
+
+/// Starts a low-priority background thread that once per second gives back cold
+/// read-only buffer/texture copies and idle card spares when VRAM approaches
+/// its target or `LARP_VRAM_FULL_PCT` of budget, preventing long-session PCIe paging.
+pub(crate) fn start_reclaim() {
+    static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if !give_back_enabled() || STARTED.get().is_some() {
+        return;
+    }
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("larp-vram-reclaim".to_owned())
+            .spawn(|| {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                // SAFETY: lowers priority of our background reclaim thread only.
+                unsafe {
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                let pct = full_pct();
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    let Some(f) = figures() else { continue };
+                    if f.budget == 0 {
+                        continue;
+                    }
+                    let threshold = f.target().min(f.budget / 100 * pct);
+                    if f.used < threshold {
+                        continue;
+                    }
+                    let goal = f.used.saturating_sub(threshold).max(64 << 20);
+                    let [buf_n, buf_bytes, buf_cand] = crate::shadow::give_back_pass(goal);
+                    let [tex_n, tex_bytes, tex_cand] =
+                        crate::resource::give_back_pass(goal.saturating_sub(buf_bytes));
+                    let [tex_demoted, tex_demoted_bytes] = crate::resource::cold_priority_pass(64);
+                    let [buf_demoted, buf_demoted_bytes] = crate::shadow::cold_priority_pass(64);
+                    crate::heaps::trim_idle_card_spare();
+                    if buf_n > 0 || tex_n > 0 || tex_demoted > 0 || buf_demoted > 0 {
+                        tracing::info!(
+                            card_mb = f.used >> 20,
+                            target_mb = f.target() >> 20,
+                            budget_mb = f.budget >> 20,
+                            buf_evicted = buf_n,
+                            buf_mb = buf_bytes >> 20,
+                            buf_cand,
+                            tex_evicted = tex_n,
+                            tex_mb = tex_bytes >> 20,
+                            tex_cand,
+                            tex_demoted,
+                            tex_demoted_mb = tex_demoted_bytes >> 20,
+                            buf_demoted,
+                            buf_demoted_mb = buf_demoted_bytes >> 20,
+                            "vram give-back & residency demotion"
+                        );
+                    } else if buf_cand > 0 || tex_cand > 0 {
+                        static LAST_SKIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let now_s = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs());
+                        let prev = LAST_SKIP.load(std::sync::atomic::Ordering::Relaxed);
+                        if now_s.saturating_sub(prev) >= 10
+                            && LAST_SKIP
+                                .compare_exchange(
+                                    prev,
+                                    now_s,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                )
+                                .is_ok()
+                        {
+                            let [tex_arc_skip, tex_com_skip] = crate::resource::given_back_skips();
+                            tracing::info!(
+                                card_mb = f.used >> 20,
+                                target_mb = f.target() >> 20,
+                                budget_mb = f.budget >> 20,
+                                buf_cand,
+                                tex_cand,
+                                tex_arc_skip,
+                                tex_com_skip,
+                                "vram give-back: cold candidates still held by active refs"
+                            );
+                        }
+                    }
+                }
+            });
+    });
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -652,6 +907,24 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     true
 }
 
+/// Room for `bytes` of a window of title memory's copy in the card's memory
+/// (`LARP_WINDOW_CARD`, `crate::shadow::window_card_cap`): the card's use
+/// and what was placed this frame stay under the budget's target. Not the
+/// placement line of [`may_place`] (three fifths or four fifths of the
+/// budget, which a card full of streamed textures is always past): the
+/// windows the caller picks are the hot ones, whose reads cross the bus
+/// every frame, and its own cap bounds them.
+pub(crate) fn room_for_window_copy(bytes: u64) -> bool {
+    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut look);
+    let Some(f) = look.figures else { return false };
+    if f.used.saturating_add(look.placed).saturating_add(bytes) > f.target() {
+        return false;
+    }
+    look.placed += bytes;
+    true
+}
+
 fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
     placement_cap(f.budget, upscaler).saturating_sub(f.used.saturating_add(placed))
 }
@@ -670,7 +943,10 @@ const UPSCALER_ROOM: u64 = 512 << 20;
 /// past it is placed in the PC's memory, which costs reads over the bus;
 /// past the budget the system pages and the device is removed.
 fn placement_cap(budget: u64, upscaler: bool) -> u64 {
-    let cap = budget / 10 * 8;
+    // On a small card ([`small_card`]) the copies get three fifths: the streamed
+    // textures and the targets arrive after them and do not fit otherwise, and the
+    // system then pages whatever it picks (zentros/larp-performance c5d15f201).
+    let cap = if small_card() { budget / 10 * 6 } else { budget / 10 * 8 };
     if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
 }
 
@@ -1068,6 +1344,21 @@ mod tests {
         let levels = run(&mut p, OVER_TARGET, 1_000_000);
         assert_eq!(levels.last(), Some(&CARD_OVER_MOST));
         assert!(levels.iter().all(|&l| l >= CARD_OVER_MOST));
+    }
+
+    #[test]
+    fn a_small_card_keeps_one_near_level_past_its_budget_unless_asked_or_refused() {
+        assert_eq!(card_asks(None, 6 * GIB), (3, 3));
+        assert_eq!(card_asks(None, 8 * GIB), (2, 4));
+        assert_eq!(card_asks(None, 0), (2, 4));
+        assert_eq!(card_asks(Some(4), 6 * GIB), (4, 4));
+        let mut p = Pressure { card_most: 3, over_most: 3, ..Pressure::default() };
+        for card_floor in [CARD_OVER_MOST, MOST_PRESSURE] {
+            run(&mut p, Sample { card_floor, ..CALM }, 10_000);
+            assert_eq!(p.level, 3);
+        }
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [4]);
+        assert_eq!(run(&mut p, Sample { card_floor: MOST_PRESSURE, ..CALM }, LOWER_FRAMES), [3]);
     }
 
     #[test]

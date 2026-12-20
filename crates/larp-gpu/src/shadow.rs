@@ -170,6 +170,13 @@ pub(crate) struct Shadow {
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
     pub(crate) place: crate::cardmem::placeline::Mark,
+    /// How many distinct frames a window outside buffers was asked for in,
+    /// and the last of them (`LARP_WINDOW_CARD`: the hot ones go to the
+    /// card's memory).
+    hot: AtomicU64,
+    hot_frame: AtomicU64,
+    own_priority: bool,
+    lowered: AtomicBool,
 }
 
 /// The host heap a copy's buffer is placed over, whole, and the buffers
@@ -276,6 +283,30 @@ const CARD_LEAST: u64 = 1 << 20;
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
 
+/// Effective cap on card-side copy bytes (`LARP_CARD_COPIES_MB`, 128..=2048 MiB; default 1024 MiB).
+fn card_most_bytes() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let mb = *MB.get_or_init(|| {
+        let asked = std::env::var("LARP_CARD_COPIES_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb > 0);
+        match asked {
+            Some(mb) => {
+                let clamped = mb.clamp(128, 2048);
+                tracing::info!(
+                    card_copies_mb = clamped,
+                    asked_mb = mb,
+                    "LARP_CARD_COPIES_MB: capping card-side copy memory"
+                );
+                clamped
+            }
+            None => CARD_MOST >> 20,
+        }
+    });
+    mb << 20
+}
+
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -323,7 +354,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (CARD_LEAST, card_most_bytes());
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -337,6 +368,7 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
         *spilled = true;
         return None;
     }
+    let most = crate::cardmem::bounded(most, 6);
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         *spilled = true;
@@ -435,7 +467,8 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    let most = crate::cardmem::bounded(WINDOW_MAPPED_MOST, 4);
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > most {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -1955,6 +1988,9 @@ impl Drop for Shadow {
         }
         if let Some(card) = &mut self.card {
             CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+            if window {
+                WINDOW_CARD[0].fetch_sub(card.size, Ordering::Relaxed);
+            }
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
@@ -2229,8 +2265,14 @@ impl Shadow {
     /// as [`loose`] notes each ask, so that [`let_go_idle`] lets it go only
     /// after the idle time from its last use.
     pub(crate) fn used_again(&self) {
-        if self.window {
+        if self.window || self.card.is_some() {
             crate::host::note_used(&self.used);
+            if self.lowered.swap(false, Ordering::Relaxed) {
+                use windows::core::Interface;
+                if let Ok(p) = self.buffer.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>() {
+                    let _ = crate::host::set_residency(&[Some(p)], true);
+                }
+            }
         }
     }
 
@@ -2272,6 +2314,7 @@ impl Shadow {
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         let _zone = larp_tracy::zone_fine!("mirror: refresh asked");
         self.place.asked(ask.who());
+        self.used_again();
         // The layer's card buffer: only held.
         if self.owned {
             self.owned_use(list, address, len, ask);
@@ -2355,6 +2398,7 @@ impl Shadow {
     pub(crate) fn refresh_exact(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         let _zone = larp_tracy::zone_fine!("mirror: exact refresh asked");
         self.place.asked(ask.who());
+        self.used_again();
         if self.owned {
             self.owned_use(list, address, len, ask);
             return;
@@ -2432,6 +2476,10 @@ impl Shadow {
             held: Default::default(),
             slab: None,
             place: crate::cardmem::placeline::Mark::new(),
+            hot: AtomicU64::new(0),
+            hot_frame: AtomicU64::new(u64::MAX),
+            own_priority: false,
+            lowered: AtomicBool::new(false),
         }
     }
 
@@ -4829,6 +4877,129 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     );
 }
 
+const GIVE_BACK_IDLE_MS: u64 = 3_000;
+const GIVE_BACK_IDLE_FRAMES: u64 = 30;
+const GIVE_BACK_MOST: usize = 128;
+static GIVEN_BACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[allow(dead_code)]
+pub(crate) fn given_back() -> [u64; 2] {
+    std::array::from_fn(|i| GIVEN_BACK[i].load(Ordering::Relaxed))
+}
+
+fn no_writes(card: &Card) -> bool {
+    !card.has_dirty.load(Ordering::Relaxed)
+        && !card.has_sent.load(Ordering::Relaxed)
+        && card.before.try_lock().is_ok()
+}
+
+fn made_again_whole(shadow: &Shadow) -> bool {
+    let Some(card) = &shadow.card else { return false };
+    !(shadow.owned
+        || shadow.window
+        || shadow.taken
+        || shadow.pieces
+        || shadow.fed
+        || shadow.uploaded.is_some()
+        || shadow.readback.is_some()
+        || shadow.object_direct.is_some()
+        || !no_writes(card))
+}
+
+/// Evicts cold read-only card-backed buffer copies when VRAM approaches its target/ceiling.
+/// They are recreated on demand from title memory if ever read again.
+pub(crate) fn give_back_pass(goal: u64) -> [u64; 3] {
+    let mut cold: Vec<((u64, usize), u64)> = Vec::new();
+    {
+        let map = buffers();
+        for (key, entry) in map.iter() {
+            let Some(shadow) = &entry.shadow else { continue };
+            if !made_again_whole(shadow) {
+                continue;
+            }
+            let used = shadow.used.load(Ordering::Relaxed);
+            if crate::host::long_ago(used, GIVE_BACK_IDLE_MS, GIVE_BACK_IDLE_FRAMES) {
+                cold.push((*key, used));
+            }
+        }
+    }
+    if cold.is_empty() {
+        return [0; 3];
+    }
+    let candidates = cold.len() as u64;
+    cold.sort_unstable_by_key(|&(_, used)| used);
+    let (mut gone, mut bytes) = (Vec::new(), 0u64);
+    {
+        let mut map = buffers_mut();
+        for (key, _) in cold {
+            if bytes >= goal || gone.len() >= GIVE_BACK_MOST {
+                break;
+            }
+            let Some(entry) = map.get_mut(&key) else { continue };
+            let Some(shadow) = &entry.shadow else { continue };
+            if !made_again_whole(shadow) {
+                continue;
+            }
+            if crate::host::references(&shadow.buffer) > 1 {
+                continue;
+            }
+            let Some(shadow) = entry.shadow.take() else { continue };
+            bytes += shadow.len;
+            crate::descriptor::stage::changed(key.0, entry.end);
+            gone.push(shadow);
+        }
+    }
+    let moved = gone.len() as u64;
+    if moved > 0 {
+        OPENED.fetch_add(1, Ordering::Release);
+    }
+    GIVEN_BACK[0].fetch_add(moved, Ordering::Relaxed);
+    GIVEN_BACK[1].fetch_add(bytes, Ordering::Relaxed);
+    for shadow in gone {
+        crate::host::retire(shadow);
+    }
+    [moved, bytes, candidates]
+}
+
+pub(crate) fn cold_priority_pass(most: usize) -> [u64; 2] {
+    use windows::core::Interface;
+    if most == 0 || !crate::host::cold_residency_enabled() {
+        return [0, 0];
+    }
+    let mut picked: Vec<(Arc<Shadow>, u64)> = Vec::new();
+    {
+        let map = buffers();
+        for entry in map.values() {
+            let Some(shadow) = &entry.shadow else { continue };
+            if !shadow.own_priority || shadow.lowered.load(Ordering::Relaxed) {
+                continue;
+            }
+            let used = shadow.used.load(Ordering::Relaxed);
+            if crate::host::long_ago(used, GIVE_BACK_IDLE_MS, GIVE_BACK_IDLE_FRAMES) {
+                picked.push((shadow.clone(), used));
+            }
+        }
+    }
+    if picked.is_empty() {
+        return [0, 0];
+    }
+    picked.sort_unstable_by_key(|(_, used)| *used);
+    picked.truncate(most);
+    let pageables: Vec<_> = picked
+        .iter()
+        .map(|(s, _)| s.buffer.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>().ok())
+        .collect();
+    if !crate::host::set_residency(&pageables, false) {
+        return [0, 0];
+    }
+    let mut bytes = 0u64;
+    for (s, _) in &picked {
+        s.lowered.store(true, Ordering::Relaxed);
+        bytes += s.len;
+    }
+    [picked.len() as u64, bytes]
+}
+
 /// The title buffer holding `address`, as (start, length), without making
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
@@ -4949,6 +5120,7 @@ pub(crate) fn try_found(address: u64, len: u64) -> Result<Option<Found>, UploadU
     if let Some(copy) = kept(address, end, std::rc::Rc::clone) {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        copy.used_again();
         return Ok(Some(Found::Kept(copy)));
     }
     // Not answered: the answers the table's change has ended go, with
@@ -5418,6 +5590,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
                     Some(_) if shadow.uploaded.is_some() => {}
                     _ => {
                         note_small(shadow);
+                        shadow.used_again();
                         return Ok(Some(shadow.clone()));
                     }
                 }
@@ -5722,6 +5895,7 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
     }
     shadow.slab = slab;
+    shadow.own_priority = card.is_some();
     shadow.card = card;
     if spilled {
         shadow.place.spilled();
@@ -5959,6 +6133,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         crate::host::note_used(&shadow.used);
+        shadow.note_hot();
         shadow.asked[0].fetch_min(address, Ordering::Relaxed);
         shadow.asked[1].fetch_max(end, Ordering::Relaxed);
         if unsized_ask {
@@ -6123,6 +6298,136 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
     Some((buffer, data.cast::<u8>(), Some(lines)))
 }
 
+/// `LARP_WINDOW_CARD` (off by default): the most megabytes of windows of
+/// title memory outside buffers whose copies shaders read in the card's own
+/// memory on a host that has no GPU upload heap (Windows 10, no resizable
+/// BAR: [`WINDOW_MAPPED_MOST`] cannot be used). Without it every read of
+/// such a window crosses the bus: a GTX 1660 SUPER's trace showed 195 MB
+/// read over PCIe in a frame, one pass at the bus's full 11.6 GB/s. A hot
+/// window (asked for in [`WINDOW_CARD_HOT`] frames) gets a card side like a
+/// big title buffer's: the CPU's side (the window as before, in the PC's
+/// memory) takes title memory, the ranges that changed go up to the card's
+/// side before each submission (`Host::card_before`), and shaders read the
+/// card's. `1`, `on` or `true` give 256 MB; a number is the megabytes.
+pub(crate) fn window_card_cap() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let Ok(raw) = std::env::var("LARP_WINDOW_CARD") else { return 0 };
+        let v = raw.trim().to_ascii_lowercase();
+        let mb = match v.as_str() {
+            "" | "0" | "off" | "false" | "no" => 0,
+            "1" | "on" | "true" | "yes" => 256,
+            n => n.parse::<u64>().unwrap_or(0),
+        };
+        if mb != 0 {
+            tracing::info!(mb, "windows of title memory: hot ones are copied to the card's memory (LARP_WINDOW_CARD)");
+        }
+        mb << 20
+    })
+}
+
+/// Frames a window must have been asked for in to go to the card.
+const WINDOW_CARD_HOT: u64 = 12;
+
+/// Windows with a card side (`LARP_WINDOW_CARD`): bytes alive, windows made,
+/// their bytes, and windows refused for the cap or the card's room, since
+/// the last frame line (the last three).
+static WINDOW_CARD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The frame line's part for the windows in the card's memory, if on.
+pub(crate) fn window_card_line() {
+    if window_card_cap() == 0 {
+        return;
+    }
+    let made = WINDOW_CARD[1].swap(0, Ordering::Relaxed);
+    let bytes = WINDOW_CARD[2].swap(0, Ordering::Relaxed);
+    let refused = WINDOW_CARD[3].swap(0, Ordering::Relaxed);
+    tracing::info!(
+        "windows in the card's memory: {} MB alive of {} MB; since the last line {made} made ({} MB), {refused} refused for room",
+        WINDOW_CARD[0].load(Ordering::Relaxed) >> 20,
+        window_card_cap() >> 20,
+        bytes >> 20,
+    );
+}
+
+/// A window's copy with a card side, for a host with no mapped card memory
+/// ([`window_card_cap`]): the window as `heap_window_buffer` makes it, in the
+/// PC's memory, is the CPU's side; `buffer`, what shaders see, is a buffer
+/// in the card's memory. `None`: off, over the cap, no room on the card or
+/// no card side to make.
+fn window_card_mirror(start: u64, len: u64) -> Option<Shadow> {
+    let cap = window_card_cap();
+    if cap == 0 {
+        return None;
+    }
+    let size = len.next_multiple_of(1 << 16);
+    let host = host()?;
+    if !host.card_ready() {
+        return None;
+    }
+    if WINDOW_CARD[0].load(Ordering::Relaxed) + size > cap || !crate::cardmem::room_for_window_copy(size) {
+        WINDOW_CARD[3].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let on_card = host.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+    let Some((staging, data, grid)) = heap_window_buffer(start, len) else {
+        return None;
+    };
+    WINDOW_CARD[0].fetch_add(size, Ordering::Relaxed);
+    WINDOW_CARD[1].fetch_add(1, Ordering::Relaxed);
+    WINDOW_CARD[2].fetch_add(size, Ordering::Relaxed);
+    CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+    crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
+    // SAFETY: a live buffer.
+    let gpu = unsafe { on_card.GetGPUVirtualAddress() };
+    let card = Card {
+        staging,
+        before: Mutex::default(),
+        dirty: Mutex::default(),
+        has_dirty: AtomicBool::new(false),
+        sent: Mutex::default(),
+        has_sent: AtomicBool::new(false),
+        size,
+    };
+    let mut shadow = Shadow::new(on_card, data, gpu, start, len);
+    shadow.window = true;
+    shadow.own_priority = true;
+    shadow.card = Some(card);
+    shadow.lines = grid;
+    Some(shadow)
+}
+
+impl Shadow {
+    /// A window of title memory outside buffers that is not in the card's
+    /// memory yet, with the card side to be had (`LARP_WINDOW_CARD`).
+    pub(crate) fn window_card_candidate(&self) -> bool {
+        self.window
+            && !self.owned
+            && !self.mapped
+            && self.card.is_none()
+            && window_card_cap() != 0
+            && self.hot.load(Ordering::Relaxed) >= WINDOW_CARD_HOT
+    }
+
+    /// Whether this is a window of title memory outside buffers.
+    pub(crate) fn is_window(&self) -> bool {
+        self.window
+    }
+
+    /// Frames a window was asked for in (hotter first, for the mover).
+    pub(crate) fn hot_frames(&self) -> u64 {
+        self.hot.load(Ordering::Relaxed)
+    }
+
+    /// Notes an ask for the window in the current frame.
+    fn note_hot(&self) {
+        let frame = crate::frame::current();
+        if self.hot_frame.load(Ordering::Relaxed) != frame && self.hot_frame.swap(frame, Ordering::Relaxed) != frame {
+            self.hot.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 fn window_mirror(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
     let mut spilled = false;
@@ -6130,7 +6435,7 @@ fn window_mirror(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
     let is_mapped = mapped.is_some();
     let (buffer, data, grid) = match mapped {
         Some((buffer, data)) => (buffer, data, None),
-        None if card_only => return None,
+        None if card_only => return window_card_mirror(start, len),
         // A heap of its own for the 64 KiB-shifted alias buffers of
         // stride-12 views (or a committed buffer as before).
         None => {
@@ -6146,6 +6451,10 @@ fn window_mirror(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
         len,
         "host copy: of loose memory, made"
     );
+    // In the PC's memory for now; the mover may give it a card side later.
+    if !is_mapped && window_card_cap() != 0 && len.next_multiple_of(1 << 16) >= CARD_LEAST {
+        spilled = true;
+    }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.mapped = is_mapped;
@@ -6166,13 +6475,16 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
         }
         window_mirror(start, len, true)
     } else {
-        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > CARD_MOST {
+        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > card_most_bytes() {
             return false;
         }
         mirrored(start, len, true)
     };
     let Some(replacement) = replacement else { return false };
     let replacement = Arc::new(replacement);
+    // A window given a card side is swept for its changed ranges like a
+    // buffer's copy in the card's memory.
+    let window_card = (copy.window && replacement.card.is_some()).then(|| Arc::downgrade(&replacement));
     let old = if copy.window {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = map.get_mut(&(start, len)).filter(|s| Arc::ptr_eq(s, copy)) else {
@@ -6201,6 +6513,9 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
         CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&replacement));
         old
     };
+    if let Some(weak) = window_card {
+        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(weak);
+    }
     old.place.promoted();
     crate::host::retire(old);
     true

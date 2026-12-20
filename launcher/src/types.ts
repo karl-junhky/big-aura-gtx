@@ -17,7 +17,7 @@ export type Language =
   | 'ko'
 export type Tab = 'Play' | 'Settings' | 'Saves' | 'Mods' | 'System' | 'Logs'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsTab = 'graphics' | 'upscaling' | 'quality' | 'effects' | 'keybinds' | 'controller' | 'game' | 'folders' | 'advanced' | 'experimental'
+export type SettingsTab = 'aura' | 'graphics' | 'upscaling' | 'quality' | 'effects' | 'keybinds' | 'controller' | 'game' | 'folders' | 'advanced' | 'experimental'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
@@ -42,6 +42,10 @@ export interface LaunchOptions {
   streamBudget: number | null
   cardBudget: number | null
   keptMipsMb: number | null
+  auraRayTracing: string
+  auraInteriorLight: boolean
+  auraAutoDetail: boolean
+  auraKeepSmall: boolean
   ultimateEdition: boolean
   viceCityPack: boolean
   dlssPreset: string

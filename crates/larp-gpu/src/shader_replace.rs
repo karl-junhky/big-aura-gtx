@@ -465,7 +465,12 @@ fn files() -> &'static Replacements {
 pub(crate) fn identity() -> [u8; 32] {
     match FOLDER.get() {
         Some(Ok(files)) => files.identity(crate::host::shadow_od()),
-        _ => *blake3::hash(b"no shader replacements").as_bytes(),
+        _ => {
+            let mut hash = blake3::Hasher::new();
+            hash.update(&[u8::from(larp_shader::soft_rt())]);
+            hash.update(b"no shader replacements");
+            *hash.finalize().as_bytes()
+        }
     }
 }
 
@@ -516,6 +521,7 @@ impl Replacements {
 
     fn identity(&self, use_od: bool) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
+        hash.update(&[u8::from(larp_shader::soft_rt())]);
         // A replacement for another adapter must not change even the file
         // count. A missing required sidecar still needs its refusal marker.
         let mut selected = Vec::with_capacity(self.files.len());
@@ -619,6 +625,9 @@ include!("retired_shaders.rs");
 
 /// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
 fn retired(name: &str) -> bool {
+    if switched_off(name, std::env::var("LARP_SHADER_OFF").ok().as_deref().unwrap_or("")) {
+        return true;
+    }
     RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
 }
 
@@ -822,6 +831,14 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
             refused += 1;
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
+    }
+    if larp_shader::soft_rt() {
+        let before = files.len();
+        files.retain(|_, f| f.views.is_empty() && !f.heap);
+        tracing::info!(
+            skipped = before - files.len(),
+            "LARP_SOFT_RT: replacements that trace host structures are not used (the translation's walks run)"
+        );
     }
     files.retain(|_, file| {
         let Err(why) = file.validate_sidecars(bundled) else { return true };
@@ -1726,9 +1743,19 @@ pub(crate) fn report() {
     );
 }
 
+/// Whether `name` (`<hash>.<stage>.<extension>`) is one `list` turns off: `LARP_SHADER_OFF`,
+/// hashes (8 to 16 hex digits, a prefix of the program's) separated by commas, semicolons or
+/// spaces; the launcher's `gtx_shader_<hash> = off`.
+fn switched_off(name: &str, list: &str) -> bool {
+    list.split([',', ';', ' '])
+        .map(str::trim)
+        .filter(|t| t.len() >= 8 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+        .any(|t| name.get(..16).is_some_and(|h| h.to_ascii_lowercase().starts_with(&t.to_ascii_lowercase())))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{File, ReplacementHash, Replacements, SHADOW, key, needs_shadow_od, retired};
+    use super::{File, ReplacementHash, Replacements, SHADOW, key, needs_shadow_od, retired, switched_off};
     use std::sync::OnceLock;
 
     #[test]
@@ -2017,11 +2044,19 @@ mod tests {
     }
 
     #[test]
+    fn shader_off_list_matches_hash_prefixes() {
+        assert!(switched_off("a6a6702e5c2a8ba9.mesh.dxil", "a6a6702e"));
+        assert!(switched_off("a6a6702e5c2a8ba9.mesh.dxil", "1234abcd, A6A6702E5C2A8BA9"));
+        assert!(!switched_off("a6a6702e5c2a8ba9.mesh.dxil", "adc5c689"));
+        assert!(!switched_off("a6a6702e5c2a8ba9.mesh.dxil", "a6a6"));
+        assert!(!switched_off("a6a6702e5c2a8ba9.mesh.dxil", ""));
+    }
+
+    #[test]
     fn retired_replacements_match_whole_names_only() {
-        assert!(retired("adc5c689b0552cc2.mesh.dxil"));
-        assert!(retired("b7a81f5b96f4ca93.mesh.views"));
         assert!(retired("6697dff15287e544.compute.dxil"));
         assert!(!retired("6697dff15287e544.pixel.dxil"));
+        assert!(!retired("adc5c689b0552cc2.mesh.dxil"));
         assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
         assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
         assert!(!retired("0000caed66eea3b1.compute.dxil"));

@@ -13,3 +13,5 @@ meshlet is chosen from the vertex-side index `subV`, but the triangle side index
 triangle list with `localP`/`subP`, and strides use each meshlet's own counts instead of the pack
 counts. Triangles then join vertices of the wrong meshlet. Fix that, verify against the translated
 shader (LARP_SHADER_SAVE) at the gas station with plants, and only then move a file back to `../replace/`.
+
+- `d9fcb8a4425fc59b` pixel (alpha-tested G-buffer), written from the translation on perf-gtx1660: 586 vs 610 DXIL instructions (~4%), never run in game. Not worth the risk for ~0.1 ms; kept for reference.

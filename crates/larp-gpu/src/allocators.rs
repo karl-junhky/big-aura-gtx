@@ -123,10 +123,12 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
 /// About fifteen seconds for an allocator reset every frame at 40 FPS.
-const RETIRE_AFTER_WINE: u32 = 600;
+/// Retiring idle allocators after this many resets bounds peak driver-side
+/// command-buffer VRAM across multi-threaded workers on Windows as well as Wine.
+const RETIRE_AFTER: u32 = 600;
 
-fn retirement_limit(asked: Option<&str>, wine: bool) -> u32 {
-    asked.and_then(|s| s.trim().parse().ok()).unwrap_or(if wine { RETIRE_AFTER_WINE } else { 0 })
+fn retirement_limit(asked: Option<&str>, _wine: bool) -> u32 {
+    asked.and_then(|s| s.trim().parse().ok()).unwrap_or(RETIRE_AFTER)
 }
 
 /// A zero limit disables retirement.
@@ -209,10 +211,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retirement_defaults_to_wine_and_respects_explicit_limits() {
-        assert_eq!(retirement_limit(None, false), 0);
+    fn retirement_defaults_and_respects_explicit_limits() {
+        assert_eq!(retirement_limit(None, false), 600);
         assert_eq!(retirement_limit(None, true), 600);
         assert_eq!(retirement_limit(Some(" 0 "), true), 0);
+        assert_eq!(retirement_limit(Some(" 0 "), false), 0);
         assert_eq!(retirement_limit(Some("12"), false), 12);
         assert_eq!(retirement_limit(Some("invalid"), true), 600);
     }

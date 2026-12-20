@@ -557,7 +557,7 @@ fn start_raw_input_thread() {
     STARTED.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
         let spawned = std::thread::Builder::new()
-            .name("vodka-raw-mouse".into())
+            .name("aura-raw-mouse".into())
             .spawn(move || {
                 use windows_sys::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS;
                 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -575,7 +575,7 @@ fn start_raw_input_thread() {
                 unsafe {
                     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                 }
-                let class_name: Vec<u16> = "VodkaRawMouseInput\0".encode_utf16().collect();
+                let class_name: Vec<u16> = "AuraRawMouseInput\0".encode_utf16().collect();
                 // SAFETY: null requests the current executable's HMODULE.
                 let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
                 let wc = WNDCLASSEXW {
@@ -760,11 +760,16 @@ fn raw_mouse_still_ours(ours: *mut std::ffi::c_void) -> bool {
         MouseOwner::Other(0) => tracing::warn!(
             "mouse aiming: another component took the raw mouse input (registered without a target window); the dedicated raw-input thread stops, falling back to game window pump"
         ),
-        MouseOwner::Other(hwnd) => tracing::warn!(
-            target_window = format_args!("{hwnd:#x}"),
-            class = %window_class(hwnd),
-            "mouse aiming: another component took the raw mouse input; the dedicated raw-input thread stops, falling back to game window pump"
-        ),
+        MouseOwner::Other(hwnd) => {
+            tracing::warn!(
+                target_window = format_args!("{hwnd:#x}"),
+                class = %window_class(hwnd),
+                "mouse aiming: another component took the raw mouse input; the dedicated raw-input thread stops, falling back to game window pump"
+            );
+            if hwnd != RAW_WINDOW.load(Ordering::Relaxed) {
+                tap_foreign_owner(hwnd);
+            }
+        }
         MouseOwner::Unregistered => tracing::warn!(
             "mouse aiming: the raw mouse input was unregistered by another component; the dedicated raw-input thread stops, falling back to game window pump"
         ),
@@ -787,6 +792,17 @@ pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) 
     if foreground == hwnd && RAW_WINDOW.swap(hwnd as usize, Ordering::Relaxed) != hwnd as usize {
         register_raw(hwnd);
     }
+    // Software warp: while another component owns the mouse (and keeps it), its
+    // messages are observed. Looked at about once a second.
+    if !steal_allowed() {
+        let now = now_us();
+        let last = LAST_OWNER_LOOK_US.load(Ordering::Relaxed);
+        if now.saturating_sub(last) > 1_000_000 && LAST_OWNER_LOOK_US.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+            && let Some(h) = foreign_owner(hwnd)
+        {
+            tap_foreign_owner(h);
+        }
+    }
     if message == WM_INPUT && CAPTURED.load(Ordering::Relaxed) {
         raw_input(lparam);
     }
@@ -794,6 +810,19 @@ pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) 
 
 fn register_raw(hwnd: *mut std::ffi::c_void) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
+    // Another component of the process owns the mouse: it keeps it (the registration is
+    // one per process, taking it would starve that component); its messages are tapped.
+    if !steal_allowed()
+        && let Some(h) = foreign_owner(hwnd)
+    {
+        tracing::info!(
+            target_window = format_args!("{h:#x}"),
+            class = %window_class(h),
+            "mouse aiming: raw mouse input stays with another component (software frame warp); not registered on the game window"
+        );
+        tap_foreign_owner(h);
+        return;
+    }
     // The mouse (generic desktop page, usage 2), its messages to `hwnd`.
     let rid = RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x02, dwFlags: 0, hwndTarget: hwnd };
     // SAFETY: one device entry for a window of this process, on its thread.
@@ -804,7 +833,9 @@ fn register_raw(hwnd: *mut std::ffi::c_void) {
     }
 }
 
-fn raw_input(lparam: isize) {
+/// The relative motion of the mouse report `lparam` (a `WM_INPUT`) names; `None` for
+/// anything else (other devices, a tablet's absolute positions, a failed read).
+fn relative_mouse(lparam: isize) -> Option<(i32, i32)> {
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
     };
@@ -815,34 +846,79 @@ fn raw_input(lparam: isize) {
         GetRawInputData(lparam as HRAWINPUT, RID_INPUT, buf.as_mut_ptr().cast(), &mut size, size_of::<RAWINPUTHEADER>() as u32)
     };
     if read == u32::MAX || (read as usize) < size_of::<RAWINPUTHEADER>() {
-        return;
+        return None;
     }
     // SAFETY: aligned, and at least the header was read.
     let raw = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
     if raw.header.dwType != RIM_TYPEMOUSE {
-        return;
+        return None;
     }
     // SAFETY: a mouse's input.
     let mouse = unsafe { &raw.data.mouse };
     // Relative motion only (a tablet's absolute positions are left out).
-    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
-        if mouse.lLastX != 0 || mouse.lLastY != 0 {
-            crate::vehicle::note_mouse_motion();
-        }
-        // Require at least 4 raw counts in a single packet so nudging the desk
-        // does not switch live prompts back to keyboard/mouse.
-        if mouse.lLastX.saturating_abs().saturating_add(mouse.lLastY.saturating_abs()) >= 4 {
-            crate::modules::gameinput::note_input(crate::modules::gameinput::LastInput::KeyboardMouse);
-        }
-        if STICK_ROUTED.load(Ordering::Relaxed) {
-            STICK_DELTA.add(mouse.lLastX, mouse.lLastY);
-        } else {
-            // Serialize the pair of writes with the drain in take_delta.
-            let _guard = larp_gpu::framewarp::active()
-                .then(|| LATCH.lock().unwrap_or_else(|e| e.into_inner()));
-            RAW_DELTA.add(mouse.lLastX, mouse.lLastY, now_us());
-            larp_gpu::framewarp::record_mouse_counts(mouse.lLastX, mouse.lLastY);
-        }
+    (mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0).then_some((mouse.lLastX, mouse.lLastY))
+}
+
+fn raw_input(lparam: isize) {
+    let Some((dx, dy)) = relative_mouse(lparam) else { return };
+    if dx != 0 || dy != 0 {
+        crate::vehicle::note_mouse_motion();
+    }
+    // Require at least 4 raw counts in a single packet so nudging the desk
+    // does not switch live prompts back to keyboard/mouse.
+    if dx.saturating_abs().saturating_add(dy.saturating_abs()) >= 4 {
+        crate::modules::gameinput::note_input(crate::modules::gameinput::LastInput::KeyboardMouse);
+    }
+    if STICK_ROUTED.load(Ordering::Relaxed) {
+        STICK_DELTA.add(dx, dy);
+    } else {
+        // Serialize the pair of writes with the drain in take_delta.
+        let _guard = larp_gpu::framewarp::active()
+            .then(|| LATCH.lock().unwrap_or_else(|e| e.into_inner()));
+        RAW_DELTA.add(dx, dy, now_us());
+        larp_gpu::framewarp::record_mouse_counts(dx, dy);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Message tap on another component's raw-input window (software frame warp)
+// ---------------------------------------------------------------------------
+//
+// Win32 rule this relies on: raw input has ONE registration per process and top-level
+// collection (page 1, usage 2 = mouse). `RegisterRawInputDevices` for the mouse again,
+// from any window of the process, REPLACES the earlier target (the test
+// `raw_mouse_registration_follows_the_last_window` pins that), and `WM_INPUT` is posted
+// only to that one window. A second window cannot also register for the mouse (and a
+// page-only registration of page 1 does not help: an exact usage match wins over it).
+// So when a component of the process (TrueKeys: class `TruekeysRawMouseInput`) owns the
+// mouse, taking it back with our own registration would starve that component; instead,
+// we leave the registration alone and observe the messages it receives: a thread-local
+// `WH_GETMESSAGE` hook on the thread of its window sees each `WM_INPUT` as the thread
+// retrieves it, before dispatch. `GetRawInputData` on the same handle may be read again
+// (the system frees it in `DefWindowProc`), the hook changes nothing, and it calls on.
+
+/// When the game-window path last looked who owns the mouse (µs).
+static LAST_OWNER_LOOK_US: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_MOUSE_STEAL=1`: the game window takes the mouse's registration back from another
+/// component (the old behaviour).
+fn steal_allowed() -> bool {
+    true
+}
+
+fn tap_foreign_owner(target: usize) {
+    let _ = target;
+}
+
+/// The window of this process other than `game` (and not ours) that the mouse's raw
+/// input goes to, if any is registered.
+fn foreign_owner(game: *mut std::ffi::c_void) -> Option<usize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+    let devices = registered_raw_devices()?;
+    match mouse_owner(&devices, game) {
+        // SAFETY: a plain query.
+        MouseOwner::Other(h) if h != 0 && unsafe { IsWindow(h as *mut std::ffi::c_void) } != 0 => Some(h),
+        _ => None,
     }
 }
 

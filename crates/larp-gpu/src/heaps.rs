@@ -80,6 +80,45 @@ const OVER_BUDGET_IDLE_MS: u64 = 1_000;
 /// free after the world loaded. In 4 MiB heaps: 39 heaps holding 15-38 MB
 /// free, about 90 MB back to the texture streamer, fps unchanged (#5692).
 const FIXED_TILE_HEAP: u64 = 4 << 20;
+/// Smaller isolated card heaps for streamed geometry's 4 MiB sparse chunks (`crate::pieces`),
+/// so long-lived geometry chunks do not pin general 32+ MiB `Kind::Card` heaps.
+const FIXED_GEOMETRY_HEAP: u64 = 16 << 20;
+
+/// `LARP_HEAP_TIGHT=1` (off by default): card heaps that leave fewer holes. Measured on a GTX 1660
+/// SUPER, 2026-12-18: after the world's load 200-256 MB of streamed geometry's heaps stood free (its
+/// chunks are 4 MiB, four to a heap, and one chunk keeps the heap), and 100-215 MB of the buffers'
+/// 32 MiB heaps, each kept by a few 64 KiB argument buffers, while the card was 400 MB over its
+/// budget. With the switch a geometry chunk has a heap of its own, buffers up to [`TIGHT_SMALL`] lie
+/// in heaps of [`FIXED_TILE_HEAP`], and the heaps a burst empties stay for the next one until the
+/// idle sweep takes them ([`tight_spares`]).
+fn tight() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_HEAP_TIGHT").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("card heaps packed tightly: 4 MiB heaps for geometry chunks and small buffers (LARP_HEAP_TIGHT=1)");
+        }
+        on
+    })
+}
+
+/// The largest buffer that goes to the small heaps with [`tight`].
+const TIGHT_SMALL: u64 = 2 << 20;
+
+/// With [`tight`], the empty heaps of a card kind kept for the next pieces. The idle sweep
+/// ([`trim_idle_card_spare`]) lets them go when the card is at its target.
+fn tight_spares(kind: Kind) -> usize {
+    if kind == Kind::Card { 1 } else { 4 }
+}
+
+/// The kind a buffer of `len` bytes asked of `kind` is placed in.
+fn buffer_kind(kind: Kind, len: u64, tight: bool) -> Kind {
+    if tight && kind == Kind::Card && len <= TIGHT_SMALL { Kind::CardTilesFixed } else { kind }
+}
+
+fn geometry_heap_size(tight: bool) -> u64 {
+    if tight { FIXED_TILE_HEAP } else { FIXED_GEOMETRY_HEAP }
+}
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,11 +138,13 @@ pub(crate) enum Kind {
     /// of [`FIXED_TILE_HEAP`] apart from the buffers a frame makes (LarpCity
     /// #5692). Chosen by [`tiles`] only; callers ask for [`Kind::Card`].
     CardTilesFixed = 4,
+    /// Dedicated 16 MiB card heaps for streamed geometry sparse chunks (`Pool::Geometry`).
+    CardGeometryTiles = 5,
 }
 
 /// How many [`Kind`]s there are.
-const KINDS: usize = 5;
-const CARD_KINDS: [Kind; 2] = [Kind::Card, Kind::CardTilesFixed];
+const KINDS: usize = 6;
+const CARD_KINDS: [Kind; 3] = [Kind::Card, Kind::CardTilesFixed, Kind::CardGeometryTiles];
 
 /// A heap's size on a card with under [`SMALL_CARD`] of its own memory. A
 /// heap goes back only when every piece of it is free, and the buffers a
@@ -147,6 +188,7 @@ fn card_heap_override(raw: &str) -> Option<u64> {
 fn selected_heap_size(kind: Kind, automatic: impl FnOnce() -> u64, card: Option<u64>) -> u64 {
     match kind {
         Kind::CardTilesFixed => FIXED_TILE_HEAP,
+        Kind::CardGeometryTiles => geometry_heap_size(tight()),
         Kind::Card => card.unwrap_or_else(automatic),
         Kind::Upload | Kind::ReadBack | Kind::Shared => automatic(),
     }
@@ -179,7 +221,7 @@ impl Kind {
 
     /// Whether its heaps are in the card's own memory.
     fn on_card(self) -> bool {
-        matches!(self, Kind::Card | Kind::CardTilesFixed)
+        matches!(self, Kind::Card | Kind::CardTilesFixed | Kind::CardGeometryTiles)
     }
 }
 
@@ -580,7 +622,7 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
-            Kind::Card | Kind::CardTilesFixed => {
+            Kind::Card | Kind::CardTilesFixed | Kind::CardGeometryTiles => {
                 D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
             }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -660,6 +702,11 @@ fn retire_on_return(limit: usize, returned: usize, mut others: impl Iterator<Ite
     }
 }
 
+/// With [`tight`]: the returned heap goes once [`tight_spares`] others stand empty.
+fn retire_tight(kind: Kind, returned: usize, mut others: impl Iterator<Item = usize>) -> Option<usize> {
+    others.nth(tight_spares(kind) - 1).map(|_| returned)
+}
+
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
@@ -675,12 +722,19 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
         if kind.on_card() || kind == Kind::Upload {
             h.empty_since = Some(crate::host::now_ms());
         }
+        // A small card keeps no empty heap of its memory as a spare: 128 MiB idle there
+        // is a texture's worth paged out (zentros/larp-performance c5d15f201).
+        let no_spare = kind.on_card() && crate::cardmem::small_card();
         let mut others = pool.heaps.iter().enumerate().filter_map(|(i, h)| {
             (i != heap && h.as_ref().is_some_and(Heap::empty)).then_some(i)
         });
         let limit = UPLOAD_SPARES.load(Ordering::Relaxed);
         let retire = if kind == Kind::Upload && (retain || limit < UPLOAD_LIMIT) {
             retire_on_return(limit, heap, others)
+        } else if kind.on_card() && tight() {
+            retire_tight(kind, heap, others)
+        } else if no_spare {
+            Some(heap)
         } else {
             others.next().map(|_| heap)
         };
@@ -716,21 +770,35 @@ fn trim_card_spare(growth: Growth, empty: bool, empty_since: Option<u64>, now: u
     empty && growth.allowed(now) && empty_since.is_some_and(|since| now.saturating_sub(since) >= idle_ms)
 }
 
+/// The card's heaps by kind (buffers, ray tracing's tiles, streamed geometry): MB of heaps and of
+/// them free. A pass over the heaps: for a line.
+pub(crate) fn card_heaps() -> [[u64; 2]; 3] {
+    CARD_KINDS.map(|kind| {
+        let pool = pool(kind);
+        let all = pool.heaps.iter().flatten();
+        [all.clone().map(|h| h.size).sum::<u64>() >> 20, all.map(|h| h.free_bytes).sum::<u64>() >> 20]
+    })
+}
+
 /// Releases cold, fully empty DEFAULT heaps under local memory pressure.
 /// The pool lock covers the age check and removal, so a racing allocation
 /// either gets the heap and clears its age or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
     let Some(f) = crate::cardmem::figures() else { return };
-    let Some(idle_ms) = card_spare_idle_ms(f, crate::cardmem::tight_budget()) else { return };
+    let idle_ms = card_spare_idle_ms(f, crate::cardmem::tight_budget())
+        .or_else(|| (f.budget != 0 && f.used >= f.target()).then_some(SPARE_IDLE_MS));
+    let Some(idle_ms) = idle_ms else { return };
     let now = crate::host::now_ms();
-    let released = CARD_KINDS.map(|kind| {
+    let mut released = Vec::new();
+    for kind in CARD_KINDS {
         let mut pool = pool(kind);
         let growth = pool.growth;
-        let spare = pool.heaps.iter_mut()
-            .find(|h| h.as_ref().is_some_and(|h| trim_card_spare(growth, h.empty(), h.empty_since, now, idle_ms)))
-            .and_then(Option::take);
-        (kind, spare)
-    });
+        for h in pool.heaps.iter_mut() {
+            if h.as_ref().is_some_and(|h| trim_card_spare(growth, h.empty(), h.empty_since, now, idle_ms)) {
+                released.push((kind, h.take()));
+            }
+        }
+    }
     // This sweep only runs at or above target. Reclaim before returning,
     // even if the next memory sample would allow deferral again.
     for (kind, spare) in released {
@@ -944,12 +1012,31 @@ mod tests {
     }
 
     #[test]
+    fn tight_heaps_hold_one_geometry_chunk_and_take_the_small_buffers() {
+        assert_eq!(geometry_heap_size(true), 4 << 20);
+        assert_eq!(geometry_heap_size(false), FIXED_GEOMETRY_HEAP);
+        assert_eq!(buffer_kind(Kind::Card, 64 << 10, true), Kind::CardTilesFixed);
+        assert_eq!(buffer_kind(Kind::Card, TIGHT_SMALL, true), Kind::CardTilesFixed);
+        assert_eq!(buffer_kind(Kind::Card, TIGHT_SMALL + STEP, true), Kind::Card);
+        assert_eq!(buffer_kind(Kind::Card, 64 << 10, false), Kind::Card);
+        assert_eq!(buffer_kind(Kind::Upload, 64 << 10, true), Kind::Upload);
+        assert!(TIGHT_SMALL <= FIXED_TILE_HEAP);
+        // One more empty heap than is kept lets the returned one go.
+        for (kind, kept) in [(Kind::Card, 1), (Kind::CardGeometryTiles, 4)] {
+            assert_eq!(retire_tight(kind, 9, 0..kept - 1), None);
+            assert_eq!(retire_tight(kind, 9, 0..kept), Some(9));
+        }
+    }
+
+    #[test]
     fn fixed_chunks_have_small_card_heaps_of_their_own() {
-        assert!(Kind::CardTilesFixed.on_card() && Kind::Card.on_card());
+        assert!(Kind::CardTilesFixed.on_card() && Kind::CardGeometryTiles.on_card() && Kind::Card.on_card());
         assert!(!Kind::Upload.on_card() && !Kind::ReadBack.on_card() && !Kind::Shared.on_card());
         assert!(matches!(Kind::CardTilesFixed.place(), crate::hostmem::Place::Card));
-        assert_eq!(Kind::CardTilesFixed as usize, KINDS - 1);
+        assert!(matches!(Kind::CardGeometryTiles.place(), crate::hostmem::Place::Card));
+        assert_eq!(Kind::CardGeometryTiles as usize, KINDS - 1);
         assert_eq!(heap_size_of(Kind::CardTilesFixed), FIXED_TILE_HEAP);
+        assert_eq!(heap_size_of(Kind::CardGeometryTiles), FIXED_GEOMETRY_HEAP);
         assert_eq!(selected_heap_size(Kind::Card, heap_size, None), heap_size());
         // (LarpCity PR #5691: HEAP on a large card, SMALL_CARD_HEAP under 10 GiB.)
         assert!(heap_size() == HEAP || heap_size() == SMALL_CARD_HEAP);
@@ -957,11 +1044,13 @@ mod tests {
         // several of the largest to a heap.
         assert!(FIXED_TILE_HEAP < HEAP && FIXED_TILE_HEAP.is_multiple_of(STEP));
         assert!(FIXED_TILE_HEAP >= 4 * (1 << 20));
+        assert!(FIXED_GEOMETRY_HEAP < HEAP && FIXED_GEOMETRY_HEAP.is_multiple_of(STEP));
+        assert!(FIXED_GEOMETRY_HEAP >= 4 * (4 << 20));
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 1 << 20), Kind::CardTilesFixed);
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 64 << 10), Kind::CardTilesFixed);
-        // Geometry's chunks keep the card's buffer heaps (they are not fixed upstream either),
-        // and so does anything larger than a fixed heap.
-        assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Geometry, 4 << 20), Kind::Card);
+        // Geometry sparse chunks use isolated 16 MiB heaps; larger allocations stay in Kind::Card.
+        assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Geometry, 4 << 20), Kind::CardGeometryTiles);
+        assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Geometry, 32 << 20), Kind::Card);
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 8 << 20), Kind::Card);
         assert_eq!(fixed_kind(Kind::Upload, crate::hostmem::Pool::RayTracing, 1 << 20), Kind::Upload);
     }
@@ -976,6 +1065,7 @@ mod tests {
                 assert_eq!(size, mb << 20);
                 assert!(size >= MOST && size.is_multiple_of(STEP));
                 assert_eq!(selected_heap_size(Kind::CardTilesFixed, || unreachable!(), card), FIXED_TILE_HEAP);
+                assert_eq!(selected_heap_size(Kind::CardGeometryTiles, || unreachable!(), card), FIXED_GEOMETRY_HEAP);
                 for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
                     assert_eq!(selected_heap_size(kind, || automatic, card), automatic);
                 }
@@ -1136,6 +1226,7 @@ pub(crate) fn buffer(
     if len > MOST {
         return None;
     }
+    let kind = buffer_kind(kind, len, tight());
     let (heap, number, at) = take(device, kind, len)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -1253,6 +1344,9 @@ fn fixed_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
     match kind {
         Kind::Card if matches!(pool, crate::hostmem::Pool::RayTracing) && len <= FIXED_TILE_HEAP => {
             Kind::CardTilesFixed
+        }
+        Kind::Card if matches!(pool, crate::hostmem::Pool::Geometry) && len <= geometry_heap_size(tight()) => {
+            Kind::CardGeometryTiles
         }
         kind => kind,
     }

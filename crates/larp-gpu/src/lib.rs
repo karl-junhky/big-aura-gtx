@@ -17,6 +17,8 @@
 
 mod submitzones;
 mod submitahead;
+mod vrs;
+mod cvv;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -31,6 +33,7 @@ mod pix;
 mod made;
 mod heaps;
 mod refill;
+mod sparks;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
@@ -45,6 +48,11 @@ pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
 mod detile_gpu;
+mod ambient;
+mod ambient_rdna1;
+mod mirror;
+mod program_text;
+mod rtproxy;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
@@ -89,6 +97,7 @@ mod finals;
 pub mod cardzones;
 mod fillclose;
 mod formatviews;
+mod glass;
 mod halves;
 mod host;
 mod indirect;

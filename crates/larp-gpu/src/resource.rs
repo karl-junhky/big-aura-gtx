@@ -1165,6 +1165,8 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    own_priority: bool,
+    lowered: std::sync::atomic::AtomicBool,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -1186,10 +1188,11 @@ pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>
 /// with 12 GB. A title texture is memory the title has either way; its host
 /// copy is the card's.
 struct Hosted {
-    /// The host copy (and twin) once made (write-once; lock-free reads).
-    /// Taken out again only when the title releases the resource.
-    made: std::sync::OnceLock<Made>,
-    /// Serializes one-time creation of `made` (never acquired on hot steady-state reads).
+    /// The host copy (and twin) once made (recreatable if cold and evicted).
+    made: std::sync::Mutex<Option<Made>>,
+    /// When the host copy was last used (`crate::host::moment`).
+    used: std::sync::atomic::AtomicU64,
+    /// Serializes creation of `made`.
     make_lock: std::sync::Mutex<()>,
     /// The layout (a `D3D12_BARRIER_LAYOUT`; for a creation with a legacy
     /// state, the layout of that state) and clear value the title created
@@ -1527,7 +1530,7 @@ pub(crate) fn host_waits(this: This) -> bool {
     let r = resource(this);
     r.desc.dimension != BUFFER
         && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
-        && r.host.made.get().is_none()
+        && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
 /// The host side of title texture `this`: made now if it is not there and
@@ -1538,15 +1541,23 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.desc.dimension == BUFFER {
         return None;
     }
-    if let Some(m) = r.host.made.get() {
-        return Some(m.clone());
+    if let Some(m) = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().cloned() {
+        crate::host::note_used(&r.host.used);
+        if m.0.lowered.swap(false, Relaxed) {
+            use windows::core::Interface;
+            if let Ok(p) = m.0.texture.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>() {
+                let _ = crate::host::set_residency(&[Some(p)], true);
+            }
+        }
+        return Some(m);
     }
     if !make || r.host.refused.load(Relaxed) {
         return None;
     }
     let _guard = r.host.make_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(m) = r.host.made.get() {
-        return Some(m.clone());
+    if let Some(m) = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().cloned() {
+        crate::host::note_used(&r.host.used);
+        return Some(m);
     }
     if r.host.refused.load(Relaxed) {
         return None;
@@ -1566,7 +1577,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
         _ => 0,
     };
-    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None) else {
+    let Some((texture, casts, own_priority)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None) else {
         r.host.refused.store(true, Relaxed);
         return None;
     };
@@ -1596,6 +1607,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     }
     let mut host = HostTexture::new(texture, layout);
     host.filled = fills(&r.desc);
+    host.own_priority = own_priority;
     if !casts.is_empty() {
         use crate::formatviews::{N, add};
         add(N::Made, 1);
@@ -1614,7 +1626,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         crate::texevents::object_made(this, &host);
     }
     let made: Made = (host, twin);
-    let _ = r.host.made.set(made.clone());
+    *r.host.made.lock().unwrap_or_else(|e| e.into_inner()) = Some(made.clone());
+    crate::host::note_used(&r.host.used);
     // Slots the title wrote with views of it while it had no host copy
     // are made before the next submission runs.
     crate::descriptor::texture_made(this as usize);
@@ -1734,7 +1747,7 @@ pub(crate) fn census() -> Census {
         let r = unsafe { &*(at as *const Resource) };
         let start = r.data() as usize;
         let place = usize::from(!(matches!(r.backing, Backing::Address(_)) && pool.iter().any(|&(s, e)| s <= start && start < e)));
-        let made = r.host.made.get();
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if place == 0 {
             let kind = match r.desc.flags {
                 f if f & 2 != 0 => 0,
@@ -1743,9 +1756,9 @@ pub(crate) fn census() -> Census {
                 _ => 3,
             };
             let title = footprint(&r.desc).map_or(0, |f| f.size) as usize;
-            c.pool_all.push((start, start + title, made.map_or(0, |(host, _)| host.bytes), kind));
+            c.pool_all.push((start, start + title, made.as_ref().map_or(0, |(host, _)| host.bytes), kind));
         }
-        match made {
+        match made.as_ref() {
             Some((host, twin)) => {
                 let kind = if host.filled { 4 } else { 0 };
                 count[kind] += 1;
@@ -1840,7 +1853,9 @@ pub(crate) fn census() -> Census {
         let twin = r
             .host
             .made
-            .get()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
             .and_then(|(_, t)| t.as_ref().map(|t| t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes)));
         c.largest.push((
             bytes,
@@ -1896,6 +1911,8 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
+            own_priority: false,
+            lowered: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -2178,7 +2195,7 @@ pub(crate) fn host_copy_fed(this: This) -> Option<bool> {
     if this.is_null() {
         return None;
     }
-    resource(this).host.made.get().map(|(h, _)| h.fed())
+    resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(h, _)| h.fed())
 }
 
 /// A title texture's host copy if it is made, without making it.
@@ -2193,6 +2210,144 @@ pub(crate) fn host_copy_made(this: This) -> Option<std::sync::Arc<HostTexture>> 
 pub(crate) fn is_resource(this: This) -> bool {
     // SAFETY: the caller's pointer is an object of ours or null.
     !this.is_null() && unsafe { (*this).table() } == RESOURCE_FUNCTIONS.0.as_ptr()
+}
+
+const GIVE_BACK_COLD_MS: u64 = 5_000;
+const GIVE_BACK_COLD_FRAMES: u64 = 50;
+const GIVE_BACK_MOST: usize = 128;
+static GIVEN_BACK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static GIVEN_BACK_SKIP: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[allow(dead_code)]
+pub(crate) fn given_back() -> [u64; 2] {
+    std::array::from_fn(|i| GIVEN_BACK[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+pub(crate) fn given_back_skips() -> [u64; 2] {
+    std::array::from_fn(|i| GIVEN_BACK_SKIP[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn made_again_whole(r: &Resource, pool: &[(usize, usize)]) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !fills(&r.desc) || !r.host.evented.load(Relaxed) || r.host.host_written.load(Relaxed) || r.host.placed.load(Relaxed) {
+        return false;
+    }
+    match r.backing {
+        Backing::Handle(_) => false,
+        Backing::Address(a) => !pool.iter().any(|&(s, e)| s <= a as usize && (a as usize) < e),
+        _ => true,
+    }
+}
+
+/// Evicts cold read-only title texture host copies when VRAM nears its budget.
+/// They are recreated and refilled from title memory via `texevents::object_made` if reused.
+pub(crate) fn give_back_pass(goal: u64) -> [u64; 3] {
+    use std::sync::atomic::Ordering::Relaxed;
+    if goal == 0 {
+        return [0; 3];
+    }
+    let pool = crate::regions::pool_ranges();
+    let candidates;
+    let mut gone: Vec<Made> = Vec::new();
+    let mut gone_bytes = 0u64;
+    {
+        let all = textures();
+        let mut cold: Vec<(u64, usize, u64)> = Vec::new();
+        for &at in all.iter() {
+            // SAFETY: `textures()` lock keeps every `Resource` alive until removed in `Drop`.
+            let r = unsafe { &*(at as *const Resource) };
+            if !made_again_whole(r, &pool) {
+                continue;
+            }
+            let Ok(made) = r.host.made.try_lock() else { continue };
+            let Some((host, None)) = made.as_ref() else { continue };
+            let used = r.host.used.load(Relaxed);
+            if crate::host::long_ago(used, GIVE_BACK_COLD_MS, GIVE_BACK_COLD_FRAMES) {
+                cold.push((used, at, host.bytes));
+            }
+        }
+        candidates = cold.len() as u64;
+        cold.sort_unstable_by_key(|c| c.0);
+        let (mut skip_arc, mut skip_com) = (0u64, 0u64);
+        for (_, at, bytes) in cold {
+            if gone_bytes >= goal || gone.len() >= GIVE_BACK_MOST {
+                break;
+            }
+            let r = unsafe { &*(at as *const Resource) };
+            let Ok(mut made) = r.host.made.try_lock() else { continue };
+            let Some((host, None)) = made.as_ref() else { continue };
+            let arc_held = std::sync::Arc::strong_count(host) > 1;
+            let com_held = crate::host::references(&host.texture) > 1;
+            if arc_held || com_held {
+                skip_arc += u64::from(arc_held);
+                skip_com += u64::from(com_held);
+                continue;
+            }
+            if let Some(m) = made.take() {
+                if let Backing::Address(a) = r.backing {
+                    let addr = a as u64;
+                    crate::descriptor::stage::changed(addr, addr + 1);
+                }
+                gone_bytes += bytes;
+                gone.push(m);
+            }
+        }
+        GIVEN_BACK_SKIP[0].store(skip_arc, Relaxed);
+        GIVEN_BACK_SKIP[1].store(skip_com, Relaxed);
+    }
+    let n = gone.len() as u64;
+    GIVEN_BACK[0].fetch_add(n, Relaxed);
+    GIVEN_BACK[1].fetch_add(gone_bytes, Relaxed);
+    for m in gone {
+        crate::host::retire(m);
+    }
+    [n, gone_bytes, candidates]
+}
+
+pub(crate) fn cold_priority_pass(most: usize) -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::core::Interface;
+    if most == 0 || !crate::host::cold_residency_enabled() {
+        return [0, 0];
+    }
+    let mut picked: Vec<std::sync::Arc<HostTexture>> = Vec::new();
+    {
+        let all = textures();
+        for &at in all.iter() {
+            if picked.len() >= most {
+                break;
+            }
+            // SAFETY: `textures()` lock keeps every `Resource` alive until removed in `Drop`.
+            let r = unsafe { &*(at as *const Resource) };
+            if r.desc.flags & 7 != 0
+                || r.host.placed.load(Relaxed)
+                || !crate::host::long_ago(r.host.used.load(Relaxed), GIVE_BACK_COLD_MS, GIVE_BACK_COLD_FRAMES)
+            {
+                continue;
+            }
+            let Ok(made) = r.host.made.try_lock() else { continue };
+            let Some((host, _)) = made.as_ref() else { continue };
+            if host.own_priority && !host.lowered.load(Relaxed) {
+                picked.push(host.clone());
+            }
+        }
+    }
+    if picked.is_empty() {
+        return [0, 0];
+    }
+    let pageables: Vec<_> = picked
+        .iter()
+        .map(|h| h.texture.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>().ok())
+        .collect();
+    if !crate::host::set_residency(&pageables, false) {
+        return [0, 0];
+    }
+    let mut bytes = 0u64;
+    for h in &picked {
+        h.lowered.store(true, Relaxed);
+        bytes += h.bytes;
+    }
+    [picked.len() as u64, bytes]
 }
 
 /// The host's description of the texture the title describes with `desc`:
@@ -2250,7 +2405,7 @@ fn host_texture(
     title: Option<&[u32]>,
     at: usize,
     placed_bytes: Option<&mut u64>,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>, bool)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
@@ -2306,7 +2461,7 @@ fn host_texture(
         if let Some(out) = placed_bytes {
             *out = bytes;
         }
-        return Some((texture, Box::default()));
+        return Some((texture, Box::default(), false));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -2392,6 +2547,11 @@ fn host_texture(
             match (made, texture.take()) {
                 (Ok(()), Some(t)) if held(&t) => {
                     pooled.set(true);
+                    // AURA (clancy-larp 6944a2d): a placed member is initialised whole
+                    // ahead of its first use.
+                    if matches!(place, crate::poolheap::Where::Placed(..)) && crate::poolheap::init_on() {
+                        crate::poolheap::to_init(&t, state as u32);
+                    }
                     return Ok(Some(t));
                 }
                 (made, _) => {
@@ -2467,7 +2627,7 @@ fn host_texture(
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
-            Some((t, casts.into_boxed_slice()))
+            Some((t, casts.into_boxed_slice(), !pooled.get()))
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
@@ -2571,7 +2731,8 @@ fn new_resource(
         heap_flags,
         backing,
         host: Hosted {
-            made: std::sync::OnceLock::new(),
+            made: std::sync::Mutex::new(None),
+            used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
             make_lock: std::sync::Mutex::new(()),
             layout,
             // SAFETY: the title passes a whole clear value (the format,
@@ -2619,7 +2780,7 @@ impl Drop for Resource {
                 }
             }
         }
-        let made = self.host.made.take();
+        let made = std::mem::take(self.host.made.get_mut().unwrap_or_else(|e| e.into_inner()));
         #[cfg(feature = "diagnostics")]
         if made
             .as_ref()
@@ -2911,9 +3072,9 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
         creation_nodes: 1,
         visible_nodes: 1,
     };
-    let resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
+    let mut resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
     let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
-    let _ = resource.host.made.set((host, None));
+    *resource.host.made.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((host, None));
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
     // (Refused, the object is dropped here, and names the handle no more.)
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
@@ -2946,7 +3107,7 @@ pub(crate) struct AtAddress {
 pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
     let at = |this: This, placed: bool| {
         let r = resource(this);
-        let host = r.host.made.get().map(|(h, _)| h.clone());
+        let host = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(h, _)| h.clone());
         AtAddress { resource: this, placed, desc: r.desc, host }
     };
     // Kept for the run ([`PLACED_TEXTURES`]).
@@ -2994,7 +3155,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
         let r = resource(this);
         let d = &r.desc;
         // (Not asked through `hosted`: looking is no use.)
-        let fed = r.host.made.get().map(|(h, _)| h.fed());
+        let fed = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(h, _)| h.fed());
         let host = match fed {
             None => "none",
             Some(true) => "fed",
@@ -3127,7 +3288,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::G
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let mut bytes = 0;
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes)).map(|(t, _)| (t, bytes))
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes)).map(|(t, _, _)| (t, bytes))
 }
 
 /// Textures the title placed in its own memory and views without a

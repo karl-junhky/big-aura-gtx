@@ -69,6 +69,11 @@ pub(crate) struct Shader {
     /// Builds or consumes data in the title's culling chain.
     cull: bool,
     container: Vec<u8>,
+    /// A program the ambient stand-in follows (`crate::ambient_rdna1`, AURA).
+    pub(crate) ambient: Option<crate::ambient_rdna1::Role>,
+    /// Its parts in the light without rays (`crate::ambient`, `crate::mirror`; none unless
+    /// `LARP_LIGHT_GRID=1`).
+    pub(crate) lighting: crate::ambient::Parts,
     /// Cached [`Shader::is_builder_spilled`] result (#1700).
     builder_spilled: OnceLock<bool>,
     /// First use by the pipeline workers, one bit each for the regular
@@ -181,6 +186,9 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
+                // (before `container`, which takes the bytes)
+                ambient: if stage == "compute" && !crate::ambient::chosen() { crate::ambient_rdna1::role(&bytes) } else { None },
+                lighting: crate::ambient::Parts::of(stage, &bytes),
                 container: bytes.into_owned(),
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
@@ -683,6 +691,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         hash: format!("{}-quad-mask", first.hash),
         cull: false,
         container: Vec::new(),
+        ambient: None,
+        lighting: crate::ambient::Parts::default(),
         builder_spilled: OnceLock::new(),
         translated,
         compile_started: Default::default(),
@@ -853,6 +863,9 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
 /// one is dropped (`draw.rs`).
 /// Whether `shaders` are a pipeline of the structure builder.
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {
+    if larp_shader::soft_rt() {
+        return false;
+    }
     let [shader] = shaders else { return false };
     shader.is_builder_spilled()
 }
@@ -988,6 +1001,22 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// Lets go of world geometry pipelines unused for `idle` frames
+/// (`make::evict_idle`).
+pub(crate) fn evict_idle(frame: u64, idle: u64) -> u64 {
+    make::evict_idle(frame, idle)
+}
+
+/// World geometry pipelines let go since the start (`make::evict_idle`).
+pub(crate) fn evicted() -> u64 {
+    make::evicted()
+}
+
+/// Host pipelines made again after being let go ([`evicted`]).
+pub(crate) fn remade() -> u64 {
+    make::remade()
 }
 
 /// Host pipelines, for the performance panel: made (compiled by the
@@ -1301,6 +1330,7 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 mod created;
+pub(crate) mod bind_shape;
 pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
@@ -1407,7 +1437,7 @@ pub fn compile_budget(max: usize) -> (usize, Option<MemoryLimit>) {
 }
 
 fn budget_for(max: usize, sample: Option<(u64, u64)>) -> (usize, Option<MemoryLimit>) {
-    let slots = make::effective_compile_slots(max, sample.map(|(c, p)| c.min(p)));
+    let slots = make::effective_compile_slots(max, sample.map(make::throttle_headroom));
     (slots, sample.filter(|_| slots < max).map(MemoryLimit::tighter))
 }
 
@@ -1618,7 +1648,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), ambient: None, lighting: crate::ambient::Parts::default(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {
