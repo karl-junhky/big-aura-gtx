@@ -1293,6 +1293,306 @@ pub(crate) unsafe fn patch_clzero_loops(
     Ok(patched)
 }
 
+/// Whether the host has AMD's SSE4a (CPUID leaf `0x8000_0001`, ECX bit 6).
+#[cfg(windows)]
+fn host_has_sse4a() -> bool {
+    std::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0001
+        && std::arch::x86_64::__cpuid(0x8000_0001).ecx & (1 << 6) != 0
+}
+
+/// `LARP_PATCH_SSE4A`: `0` or `off` leaves `insertq` to [`emulate`], `force`
+/// replaces it on a processor that has it too (for tests).
+#[cfg(windows)]
+fn sse4a_patch_wanted() -> bool {
+    let asked = std::env::var("LARP_PATCH_SSE4A").unwrap_or_default();
+    match asked.trim() {
+        "0" | "off" => false,
+        "force" => std::is_x86_feature_detected!("bmi2"),
+        _ => !host_has_sse4a() && std::is_x86_feature_detected!("bmi2"),
+    }
+}
+
+/// An `insertq dst, src, len, index` in the title's code.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InsertSite {
+    rva: usize,
+    /// The instruction's bytes, at least the five a `jmp` takes.
+    size: usize,
+    dst: u8,
+    src: u8,
+    len: u8,
+    index: u8,
+}
+
+/// The room one `insertq` thunk is given.
+#[cfg(windows)]
+const INSERT_THUNK_SIZE: usize = 96;
+
+/// What `insertq dst, src, len, index` does, as [`insertq`] and [`apply`]
+/// do it (the high quadword zeroed), with no flag and no other register
+/// changed: `pdep`, `pext`, `not`, `lea` and the moves set no flags. The
+/// jump back is the caller's to add.
+#[cfg(windows)]
+fn insert_thunk(dst: u8, src: u8, len: u8, index: u8) -> Vec<u8> {
+    let mask = field_mask(len) << (index & 63);
+    let xmm = |opcode: u8, reg: u8, gpr: u8| {
+        [0x66, 0x48 | (reg >> 3) << 2, 0x0f, opcode, 0xc0 | (reg & 7) << 3 | gpr]
+    };
+    let mut code = Vec::with_capacity(INSERT_THUNK_SIZE);
+    code.extend_from_slice(&[0x50, 0x51, 0x52]); // push rax; push rcx; push rdx
+    code.extend_from_slice(&[0x48, 0xba]); // mov rdx, mask
+    code.extend_from_slice(&mask.to_le_bytes());
+    code.extend_from_slice(&xmm(0x7e, src, 0)); // movq rax, src
+    code.extend_from_slice(&[0xc4, 0xe2, 0xfb, 0xf5, 0xc2]); // pdep rax, rax, rdx
+    code.extend_from_slice(&[0x48, 0xf7, 0xd2]); // not rdx
+    code.extend_from_slice(&xmm(0x7e, dst, 1)); // movq rcx, dst
+    code.extend_from_slice(&[0xc4, 0xe2, 0xf2, 0xf5, 0xca]); // pext rcx, rcx, rdx
+    code.extend_from_slice(&[0xc4, 0xe2, 0xf3, 0xf5, 0xca]); // pdep rcx, rcx, rdx
+    code.extend_from_slice(&[0x48, 0x8d, 0x04, 0x08]); // lea rax, [rax + rcx]
+    code.extend_from_slice(&xmm(0x6e, dst, 0)); // movq dst, rax
+    code.extend_from_slice(&[0x5a, 0x59, 0x58]); // pop rdx; pop rcx; pop rax
+    code
+}
+
+/// The `insertq` with immediates in `image`'s functions, as its exception
+/// table (`table`: begin, end and unwind RVAs) bounds them. Only bytes that
+/// are an instruction of their function when it is decoded from its start
+/// count.
+#[cfg(windows)]
+fn find_inserts(image: &[u8], table: &[u8]) -> Vec<InsertSite> {
+    let rva = |e: &[u8], at: usize| u32::from_le_bytes([e[at], e[at + 1], e[at + 2], e[at + 3]]) as usize;
+    let mut sites = Vec::new();
+    for entry in table.chunks_exact(12) {
+        let (begin, end) = (rva(entry, 0), rva(entry, 4));
+        if begin == 0 || begin >= end {
+            continue;
+        }
+        let Some(code) = image.get(begin..end) else { continue };
+        // f2 [rex] 0f 78
+        let candidate = code.windows(4).any(|w| {
+            w[0] == 0xf2 && (w[1..3] == [0x0f, 0x78] || (w[1] & 0xf0 == 0x40 && w[2..] == [0x0f, 0x78]))
+        });
+        if !candidate {
+            continue;
+        }
+        let mut decoder = Decoder::with_ip(64, code, begin as u64, DecoderOptions::AMD);
+        for ins in &mut decoder {
+            if ins.code() != Code::Insertq_xmm_xmm_imm8_imm8 || ins.len() < 5 {
+                continue;
+            }
+            if let (Some(dst), Some(src)) = (xmm_number(ins.op0_register()), xmm_number(ins.op1_register())) {
+                sites.push(InsertSite {
+                    rva: ins.ip() as usize,
+                    size: ins.len(),
+                    dst: dst as u8,
+                    src: src as u8,
+                    len: ins.immediate8(),
+                    index: ins.immediate8_2nd(),
+                });
+            }
+        }
+    }
+    sites.sort_unstable_by_key(|s| s.rva);
+    sites.dedup_by_key(|s| s.rva);
+    sites
+}
+
+/// The bytes of a `jmp` at `at` to `to`.
+#[cfg(windows)]
+fn jump(at: usize, to: usize) -> anyhow::Result<[u8; 5]> {
+    let rel = i32::try_from(to as i64 - (at as i64 + 5)).map_err(|_| anyhow::anyhow!("insertq thunk out of rel32 reach"))?;
+    let r = rel.to_le_bytes();
+    Ok([0xe9, r[0], r[1], r[2], r[3]])
+}
+
+/// On a processor without SSE4a (all of Intel's), puts a jump to code of
+/// ours over every `insertq` with immediates in the freshly mapped image.
+/// The title packs vertices with them, and each raised an exception.
+///
+/// # Safety
+/// `base` is the mapped image described by `info`, and no title code is
+/// running in it yet.
+#[cfg(windows)]
+pub(crate) unsafe fn patch_inserts(base: usize, info: &larp_pe::ImageInfo) -> anyhow::Result<usize> {
+    if !info.has_exception_table || !sse4a_patch_wanted() {
+        return Ok(0);
+    }
+    // SAFETY: the mapped image, whose headers the system's loader checked.
+    let (image, table) = unsafe {
+        let image = std::slice::from_raw_parts(base as *const u8, info.size_of_image as usize);
+        let nt = base + std::ptr::read_unaligned((base + 0x3c) as *const u32) as usize;
+        // The exception directory: the fourth of PE32+'s, past the 4 byte
+        // signature, the 20 byte file header and 112 bytes of optional one.
+        let directory = nt + 4 + 20 + 112 + 3 * 8;
+        let at = std::ptr::read_unaligned(directory as *const u32) as usize;
+        let len = std::ptr::read_unaligned((directory + 4) as *const u32) as usize;
+        (image, image.get(at..at.saturating_add(len)).unwrap_or(&[]))
+    };
+    let sites = find_inserts(image, table);
+    if sites.is_empty() {
+        return Ok(0);
+    }
+    let block_len = (sites.len() * INSERT_THUNK_SIZE).next_multiple_of(PAGE as usize);
+    let block = crate::tls::near_block(base, info.size_of_image as usize, block_len)? as usize;
+    let mut jumps = Vec::with_capacity(sites.len());
+    for (i, site) in sites.iter().enumerate() {
+        let thunk = block + i * INSERT_THUNK_SIZE;
+        let at = base + site.rva;
+        let mut code = insert_thunk(site.dst, site.src, site.len, site.index);
+        code.extend_from_slice(&jump(thunk + code.len(), at + site.size)?);
+        debug_assert!(code.len() <= INSERT_THUNK_SIZE);
+        // SAFETY: inside the block, which nothing runs yet.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), thunk as *mut u8, code.len()) };
+        jumps.push((at, site.size, jump(at, thunk)?));
+    }
+    let mut old = 0;
+    // SAFETY: the block is ours.
+    if unsafe { VirtualProtect(block as _, block_len, PAGE_EXECUTE_READ, &mut old) } == 0 {
+        anyhow::bail!("VirtualProtect(insertq thunks) failed: {}", std::io::Error::last_os_error());
+    }
+    for &(at, size, jump) in &jumps {
+        // SAFETY: an instruction of the image, which no thread runs yet.
+        unsafe {
+            if VirtualProtect(at as _, size, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                anyhow::bail!("VirtualProtect(insertq) failed: {}", std::io::Error::last_os_error());
+            }
+            let code = std::slice::from_raw_parts_mut(at as *mut u8, size);
+            let (head, rest) = code.split_at_mut(jump.len());
+            head.copy_from_slice(&jump);
+            fill_nops(rest);
+            VirtualProtect(at as _, size, old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), at as _, size);
+        }
+    }
+    tracing::info!(
+        patched = jumps.len(),
+        "console instructions: this processor lacks SSE4a; insertq replaced by code of ours"
+    );
+    Ok(jumps.len())
+}
+
+#[cfg(all(test, windows))]
+mod insert_patch_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, VirtualAlloc};
+
+    /// The seven forms the title has, and fields at and past the ends.
+    const FORMS: [(u8, u8); 11] = [
+        (8, 0), (24, 0), (16, 16), (16, 48), (8, 8), (8, 16), (8, 24), (1, 63), (0, 0), (13, 5), (32, 40),
+    ];
+
+    fn encode(dst: u8, src: u8, len: u8, index: u8) -> Vec<u8> {
+        let rex = 0x40 | (dst >> 3) << 2 | src >> 3;
+        let mut code = vec![0xf2];
+        if rex != 0x40 {
+            code.push(rex);
+        }
+        code.extend_from_slice(&[0x0f, 0x78, 0xc0 | (dst & 7) << 3 | (src & 7), len, index]);
+        code
+    }
+
+    /// Runs `body` with `dst` and `src` loaded from memory and returns what
+    /// `dst` holds after, the flags before and after, and the sum of the
+    /// three scratch registers.
+    fn run(body: &[u8], dst: u8, src: u8, a: [u64; 2], b: [u64; 2]) -> ([u64; 2], bool) {
+        let load = |reg: u8, rm: u8| [0xf3, 0x40 | (reg >> 3) << 2, 0x0f, 0x6f, (reg & 7) << 3 | rm];
+        let mut code = Vec::new();
+        // xmm6 to xmm15 are the caller's: keep the two used ones. rcx: the
+        // arguments, rdx: the saved registers.
+        for (reg, at) in [(dst, 0u8), (src, 16)] {
+            code.extend_from_slice(&[0xf3, 0x40 | (reg >> 3) << 2, 0x0f, 0x7f, 0x42 | (reg & 7) << 3, at]);
+        }
+        code.extend_from_slice(&load(dst, 1));
+        // movdqu src, [rcx + 16]
+        if src != dst {
+            code.extend_from_slice(&[0xf3, 0x40 | (src >> 3) << 2, 0x0f, 0x6f, 0x41 | (src & 7) << 3, 16]);
+        }
+        // mov rax, rdx; stc: the flags and registers that must survive
+        code.extend_from_slice(&[0x48, 0x89, 0xd0, 0xf9]);
+        code.extend_from_slice(body);
+        // setc [rcx + 32]; sub rax, rdx; mov [rcx + 40], rax
+        code.extend_from_slice(&[0x0f, 0x92, 0x41, 32, 0x48, 0x29, 0xd0, 0x48, 0x89, 0x41, 40]);
+        // movdqu [rcx], dst
+        code.extend_from_slice(&[0xf3, 0x40 | (dst >> 3) << 2, 0x0f, 0x7f, 0x01 | (dst & 7) << 3]);
+        for (reg, at) in [(dst, 0u8), (src, 16)] {
+            code.extend_from_slice(&[0xf3, 0x40 | (reg >> 3) << 2, 0x0f, 0x6f, 0x42 | (reg & 7) << 3, at]);
+        }
+        code.push(0xc3);
+        let mut data = [a[0], a[1], b[0], b[1], 0, 99];
+        let mut saved = [0u64; 4];
+        // SAFETY: a page of our own, holding the code built above.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            assert!(!page.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+            let f: extern "win64" fn(*mut u64, *mut u64) = std::mem::transmute(page);
+            f(data.as_mut_ptr(), saved.as_mut_ptr());
+        }
+        ([data[0], data[1]], data[4] & 0xff == 1 && data[5] == 0)
+    }
+
+    #[test]
+    fn a_thunk_does_what_insertq_does_and_keeps_the_rest() {
+        if !std::is_x86_feature_detected!("bmi2") {
+            return;
+        }
+        let (a, b) = ([0x0123_4567_89ab_cdef, 0x1111], [0xfedc_ba98_7654_3210, 0x2222]);
+        for (len, index) in FORMS {
+            for (dst, src) in [(0, 1), (11, 12), (9, 7), (4, 3), (14, 13), (0, 0), (8, 8), (15, 15)] {
+                let (got, kept) = run(&insert_thunk(dst, src, len, index), dst, src, a, b);
+                let source = if dst == src { a[0] } else { b[0] };
+                assert_eq!(got, [insertq(a[0], source, len, index), 0], "{dst} {src} {len} {index}");
+                assert!(kept, "flags and registers");
+                // A field past bit 63 is undefined on the processor.
+                let whole = usize::from(index) + if len == 0 { 64 } else { usize::from(len) } <= 64;
+                if host_has_sse4a() && whole {
+                    let (native, _) = run(&encode(dst, src, len, index), dst, src, a, b);
+                    assert_eq!(got[0], native[0], "the processor's own: {dst} {src} {len} {index}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_instructions_of_a_function_are_found() {
+        let mut image = vec![0xccu8; 256];
+        let real = encode(11, 12, 16, 16);
+        image[0x40] = 0x90;
+        image[0x41..0x41 + real.len()].copy_from_slice(&real);
+        // mov rax, imm64 with the same bytes inside it.
+        image[0x80..0x82].copy_from_slice(&[0x48, 0xb8]);
+        image[0x82..0x82 + 6].copy_from_slice(&encode(0, 1, 8, 8));
+        // The same outside every function.
+        image[0xc0..0xc0 + 6].copy_from_slice(&encode(0, 1, 8, 8));
+        let table: Vec<u8> = [0x40u32, 0x49, 0, 0x80, 0x8a, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(
+            find_inserts(&image, &table),
+            [InsertSite { rva: 0x41, size: 7, dst: 11, src: 12, len: 16, index: 16 }]
+        );
+    }
+
+    /// The whole game, when a copy of its image is at hand (`LARP_TEST_IMAGE`,
+    /// the mapped image): every site is one `emulate` would have done.
+    #[test]
+    fn the_titles_sites() {
+        let Some(path) = std::env::var_os("LARP_TEST_IMAGE") else { return };
+        let image = std::fs::read(path).unwrap();
+        let nt = u32::from_le_bytes(image[0x3c..0x40].try_into().unwrap()) as usize;
+        let d = nt + 136 + 24;
+        let at = u32::from_le_bytes(image[d..d + 4].try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(image[d + 4..d + 8].try_into().unwrap()) as usize;
+        let sites = find_inserts(&image, &image[at..at + len]);
+        for s in &sites {
+            println!("{:#x} {s:?}", s.rva);
+            let op = classify(&image[s.rva..s.rva + WINDOW], s.rva as u64).op;
+            let field = Field::Immediate { len: s.len, index: s.index };
+            assert_eq!(op, Some(Op::Insertq { dst: s.dst.into(), src: s.src.into(), field }));
+        }
+        assert_eq!(sites.len(), 17);
+    }
+}
+
 #[cfg(all(test, windows))]
 mod clzero_patch_tests {
     use super::*;
