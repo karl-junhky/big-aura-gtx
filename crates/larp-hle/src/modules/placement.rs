@@ -36,6 +36,10 @@
 //!   passed on either ([`SetThreadAffinityMask`]): it would take the thread
 //!   off those cores, or put it on one processor of them.
 //!
+//!   Where the fast class has at most eight logical processors and slower
+//!   cores stand by, nothing is bound unless `fast` is asked for
+//!   ([`too_few`]).
+//!
 //!   A thread the card driver starts from the host's own side under Proton
 //!   is not a Windows thread: it takes its creator's mask (Linux), which is
 //!   all of the process's processors unless a bound thread created it. A host
@@ -400,6 +404,17 @@ fn select_cores(cores: &[(u8, u64)], allowed: u64, preferred: u64, fast: u64, mo
     }
 }
 
+/// Whether the processor's fast cores are too few to bind the title and the
+/// frame threads to by default: at most eight logical processors (four
+/// cores, as in many laptops) while slower cores stand by. The title places
+/// its threads for [`CONSOLE_PROCESSORS`]. Six fast cores and more are
+/// bound to as before.
+/// (The idea is larp-more-better's, github.com/larp-more-better/larp-more-better,
+/// GPL-3.0, which binds to fourteen or more only.)
+fn too_few(allowed: u64, fast: u64) -> bool {
+    (1..=8).contains(&(allowed & fast).count_ones()) && allowed & !fast != 0
+}
+
 fn chosen() -> Placement {
     let cores = classed_cores().unwrap_or_default();
     if matches!(mode(), Mode::Title | Mode::Free) && !cores.is_empty() {
@@ -419,6 +434,15 @@ fn chosen() -> Placement {
     let selected = select_cores(&cores, allowed as u64, better, fast, mode());
     if matches!(mode(), Mode::Title | Mode::Free) {
         return selected;
+    }
+    if std::env::var_os("LARP_CORES").is_none() && too_few(allowed as u64, fast) {
+        larp_gpu::list::set_stream_topology(cores.len(), 0);
+        tracing::info!(
+            fast = listed(allowed as u64 & fast),
+            processors = listed(allowed as u64),
+            "thread placement: too few fast cores to hold the title's threads; nothing is bound (LARP_CORES=fast binds)"
+        );
+        return Placement { bound: None, ..selected };
     }
     let physical = selected.physical;
     let Some(wanted) = selected.bound else {
@@ -1330,6 +1354,22 @@ pub(crate) mod tests {
             );
             assert_eq!(priority.get(), changed);
         }
+    }
+
+    #[test]
+    fn only_hybrid_processors_with_few_fast_cores_are_left_unbound() {
+        // 4P+8E and 4P+4E laptops, and 2P+8E.
+        assert!(super::too_few(0xf_ffff >> 4, 0xff));
+        assert!(super::too_few(0xfff, 0xff));
+        assert!(super::too_few(0xfff, 0xf));
+        // 6P+8E and 8P+16E are bound as before.
+        assert!(!super::too_few(0xf_ffff, 0xfff));
+        assert!(!super::too_few(0xffff_ffff, 0xffff));
+        // Cores of one kind.
+        assert!(!super::too_few(0xff, 0xff));
+        assert!(!super::too_few(0xfff, 0xfff));
+        // Fast cores the process may not use.
+        assert!(!super::too_few(0xf00, 0xff));
     }
 
     #[test]

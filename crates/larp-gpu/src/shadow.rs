@@ -310,6 +310,11 @@ fn card_most_bytes() -> u64 {
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// For the memory line: [`CARD_BYTES`].
+pub(crate) fn card_sides() -> [u64; 2] {
+    std::array::from_fn(|i| CARD_BYTES[i].load(Ordering::Relaxed))
+}
+
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 /// Lock-free fast-path hints for [`card_dirty`] (LarpCity #5646): avoids
@@ -1905,7 +1910,6 @@ pub(crate) static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::
 static OWNED_LIVE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// For the reservations' lines: [`OWNED_LIVE`].
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn owned_copies() -> [u64; 3] {
     std::array::from_fn(|i| OWNED_LIVE[i].load(Ordering::Relaxed))
 }
@@ -1951,7 +1955,6 @@ pub(crate) fn taken_copies() -> [u64; 2] {
 static UPLOADED_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// For the buffer objects' lines: [`UPLOADED_LIVE`].
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn uploaded_copies() -> [u64; 2] {
     std::array::from_fn(|i| UPLOADED_LIVE[i].load(Ordering::Relaxed))
 }

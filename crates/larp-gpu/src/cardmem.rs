@@ -734,6 +734,30 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         pipelines_remade = crate::pipeline::remade(),
         "card memory summary"
     );
+    // What the Copies pool is made of.
+    let [owned, owned_bytes, windows] = crate::shadow::owned_copies();
+    let [uploaded, uploaded_bytes] = crate::shadow::uploaded_copies();
+    let [card, before] = crate::shadow::card_sides();
+    let [slab_live, slab_kept] = crate::ownedslab::card_bytes();
+    let [numbered, numbered_bytes, idle, idle_bytes, let_go, let_go_bytes] = crate::memory::held();
+    tracing::info!(
+        owned,
+        owned_mb = mb(owned_bytes),
+        windows,
+        uploaded,
+        uploaded_mb = mb(uploaded_bytes),
+        card_sides_mb = mb(card),
+        before_mb = mb(before),
+        slab_live_mb = mb(slab_live),
+        slab_kept_mb = mb(slab_kept),
+        numbered,
+        numbered_mb = mb(numbered_bytes),
+        idle,
+        idle_mb = mb(idle_bytes),
+        orphans_let_go = let_go,
+        orphans_let_go_mb = mb(let_go_bytes),
+        "copies held"
+    );
     #[cfg(feature = "diagnostics")]
     placeline::pressure_log::summary();
 }
