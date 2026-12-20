@@ -36,7 +36,7 @@ param(
     [int]$CopySlabMb = 2,
     [int]$CardHeapMb = 32,
     [int]$ThinThreads = 0,
-    [int]$PipelineWorkers = 2,
+    [int]$PipelineWorkers = 0,
     [switch]$NoDynLod,
     [int]$FrameRate = 40,
     [int]$VramFullPct = 86,
@@ -141,7 +141,8 @@ if (-not $HardwareRt) {
 if (-not $NoDynLod) { $env:LARP_DYN_LOD = '28,31,0.35,0.50' }
 $env:LARP_STREAM_KEEP_SMALL = "$KeepSmall"
 $env:LARP_KEPT_MIPS_MB = "$KeptMips"
-$env:LARP_PIPELINE_WORKERS = "$PipelineWorkers"
+# 0: the engine sizes its shader compilers by CPU and free RAM
+if ($PipelineWorkers -gt 0) { $env:LARP_PIPELINE_WORKERS = "$PipelineWorkers" } else { Remove-Item Env:LARP_PIPELINE_WORKERS -ErrorAction SilentlyContinue }
 
 $effectiveThin = if ($ThinThreads -gt 0) {
     $ThinThreads

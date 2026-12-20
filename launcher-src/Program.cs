@@ -40,7 +40,6 @@ namespace BigAuraLauncher
         public int TexBlock;
         public int CopySlabMb;
         public int CardHeapMb;
-        public int PipelineWorkers;
         public string RenderText;
         public string CityText;
         public string WhySummary;
@@ -173,7 +172,7 @@ namespace BigAuraLauncher
                     CmdFile = "PLAY-6GB-CLEANFAST.cmd",
                     Scale = 0.667,
                     CardBudget = 4850, StreamBudget = 800, CardOver = 3, KeepSmall = 64, KeptMips = 32,
-                    CardCopiesMb = 192, TexBlock = 16, CopySlabMb = 2, CardHeapMb = 32, PipelineWorkers = 2,
+                    CardCopiesMb = 192, TexBlock = 16, CopySlabMb = 2, CardHeapMb = 32,
                     RenderText = "720p→1080p",
                     CityText = "50%",
                     WhySummary = "Оптимальный баланс между чёткой картинкой и стабильными 30–40+ FPS на 6 GB картах. Без мыла VRS, с новым светом по сетке сцены, дальними тенями и плотной укладкой видеопамяти против фризов.",
@@ -191,7 +190,7 @@ namespace BigAuraLauncher
                     CmdFile = "PLAY-4-6GB-TURBO.cmd",
                     Scale = 0.667,
                     CardBudget = 3450, StreamBudget = 850, CardOver = 3, KeepSmall = 48, KeptMips = 24,
-                    CardCopiesMb = 128, TexBlock = 16, CopySlabMb = 2, CardHeapMb = 32, PipelineWorkers = 2,
+                    CardCopiesMb = 128, TexBlock = 16, CopySlabMb = 2, CardHeapMb = 32,
                     RenderText = "720p→1080p",
                     CityText = "15%",
                     WhySummary = "Для видеокарт с 4 GB VRAM (GTX 1650) или слабых систем, где игра упирается в нехватку видеопамяти и процессора в плотном городе.",
@@ -209,7 +208,7 @@ namespace BigAuraLauncher
                     CmdFile = "PLAY-GHETTO-60FPS.cmd",
                     Scale = 0.34,
                     CardBudget = 4850, StreamBudget = 600, CardOver = 4, KeepSmall = 64, KeptMips = 32,
-                    CardCopiesMb = 192, TexBlock = 16, CopySlabMb = 2, CardHeapMb = 32, PipelineWorkers = 2,
+                    CardCopiesMb = 192, TexBlock = 16, CopySlabMb = 2, CardHeapMb = 32,
                     RenderText = "367p→1080p",
                     CityText = "10%",
                     WhySummary = "Вырезано всё, что можно: теней от солнца и ламп нет, толпа и трафик 10%, рендер 653×367. На GTX 1660 SUPER около 40 FPS в городе и 45–60 в лёгких сценах. Миссии лучше проходить на CleanFast: машин почти нет, персонажи в катсценах могут пропадать.",
@@ -227,7 +226,7 @@ namespace BigAuraLauncher
                     CmdFile = "PLAY-RTX-LAPTOP.cmd",
                     Scale = 0.667,
                     CardBudget = 4700, StreamBudget = 800, CardOver = 3, KeepSmall = 64, KeptMips = 32,
-                    CardCopiesMb = 192, TexBlock = 16, CopySlabMb = 2, CardHeapMb = 32, PipelineWorkers = 2,
+                    CardCopiesMb = 192, TexBlock = 16, CopySlabMb = 2, CardHeapMb = 32,
                     RenderText = "720p→1080p DLSS",
                     CityText = "35%",
                     WhySummary = "CleanFast под ноутбуки с RTX: та же чистая картинка, но апскейл через DLSS вместо FSR, бюджет видеопамяти с запасом под экран ноутбука и меньше толпы и трафика, чтобы разгрузить процессор. В логах такого ноутбука упор в CPU (prep 24–30 мс), а не в видеокарту.",
@@ -245,7 +244,7 @@ namespace BigAuraLauncher
                     CmdFile = "PLAY-RTX-LAPTOP-LITE.cmd",
                     Scale = 0.58,
                     CardBudget = 4700, StreamBudget = 700, CardOver = 3, KeepSmall = 64, KeptMips = 32,
-                    CardCopiesMb = 192, TexBlock = 16, CopySlabMb = 2, CardHeapMb = 32, PipelineWorkers = 2,
+                    CardCopiesMb = 192, TexBlock = 16, CopySlabMb = 2, CardHeapMb = 32,
                     RenderText = "625p→1080p DLSS",
                     CityText = "20%",
                     WhySummary = "Для случая, когда CleanFast всё равно упирается в процессор. Толпа и трафик 20%, без света по сетке (он тратит CPU-потоки), тени от солнца low, меньше обновлений текстур за кадр. Картинка чуть проще, но тени и свет остаются, как в CleanFast.",
@@ -263,7 +262,7 @@ namespace BigAuraLauncher
                     CmdFile = "PLAY-8GB-1080P.cmd",
                     Scale = 1.0,
                     CardBudget = 6800, StreamBudget = 1400, CardOver = 2, KeepSmall = 128, KeptMips = 64,
-                    CardCopiesMb = 256, TexBlock = 16, CopySlabMb = 4, CardHeapMb = 64, PipelineWorkers = 4,
+                    CardCopiesMb = 256, TexBlock = 16, CopySlabMb = 4, CardHeapMb = 64,
                     RenderText = "1080p натив",
                     CityText = "50%",
                     WhySummary = "Нативное разрешение 1080p без даунскейла и повышенная дальность прорисовки для видеокарт с запасом видеопамяти от 8 GB.",
@@ -1584,7 +1583,8 @@ namespace BigAuraLauncher
             env["LARP_DYN_LOD"] = "28,31,0.35,0.50";
             env["LARP_STREAM_KEEP_SMALL"] = p.KeepSmall.ToString(inv);
             env["LARP_KEPT_MIPS_MB"] = p.KeptMips.ToString(inv);
-            env["LARP_PIPELINE_WORKERS"] = p.PipelineWorkers.ToString(inv);
+            // LARP_PIPELINE_WORKERS stays unset: the engine sizes its shader compilers by CPU and free RAM. Two fixed ones
+            // left a first start without a shader cache waiting for shaders in the world.
             env["LARP_THIN_THREADS"] = ComputeThinThreads().ToString(inv);
             env["LARP_COMPILE_RAM_LOW_MB"] = "1024";
             env["LARP_DSTORAGE_CACHE_GB"] = "20";

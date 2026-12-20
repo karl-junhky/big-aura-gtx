@@ -174,6 +174,14 @@
 
 </details>
 
+## Исходный код
+
+- **Лаунчер**: папка [`launcher-src`](launcher-src).
+- **Движок `engine/aura.exe`**: ветка [`engine-source`](https://github.com/karl-junhky/big-aura-gtx/tree/engine-source).
+- **Движок `engine/aura-ghetto.exe`**: ветка [`engine-source-ghetto`](https://github.com/karl-junhky/big-aura-gtx/tree/engine-source-ghetto).
+
+В обеих ветках первый коммит — исходники [VODKA](https://github.com/skuza-oss/vodka) без правок, следующие — изменения big-aura. Внутри есть работа [AURA](https://github.com/nogueiraaaabb/aura) и порты из других форков. Лицензия GPL-3.0.
+
 ## Вместе быстрее
 
 <a href="https://www.donationalerts.com/r/shhriff"><img src="docs/art/support.jpg" width="100%" alt="Вместе быстрее: поддержать проект"></a>
