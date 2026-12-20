@@ -75,7 +75,7 @@ namespace BigAuraLauncher
     /// </summary>
     public partial class MainWindow : Window
     {
-        public const string Version = "1.0.7";
+        public const string Version = "1.0.8";
         private const string DonateUrl = "https://www.donationalerts.com/r/shhriff";
         private const string ReleasesUrl = "https://github.com/karl-junhky/big-aura-gtx/releases";
         private const string LatestReleaseApiUrl = "https://api.github.com/repos/karl-junhky/big-aura-gtx/releases/latest";
@@ -1614,6 +1614,8 @@ namespace BigAuraLauncher
             env["LARP_VRAM_FULL_PCT"] = "86";
             env["LARP_VRAM_GIVE_BACK"] = "1";
             env["LARP_COLD_RESIDENCY"] = "1";
+            // Every profile: 4 MiB heaps leave fewer empty holes in the card's memory.
+            env["LARP_HEAP_TIGHT"] = "1";
 
             // Same switches as launch\play.ps1 -Tuned39 / -Ghetto.
             bool ghetto = p.Id == "ghetto";
@@ -1628,7 +1630,6 @@ namespace BigAuraLauncher
                 env["LARP_RDNA1_AMBIENT_ALPHA"] = "0.80";
                 env["LARP_RDNA1_AMBIENT_ROOM"] = "1";
                 env["LARP_COMPACT_PACE"] = "1";
-                env["LARP_HEAP_TIGHT"] = "1";
                 env["LARP_THIN_PRIORITY"] = "1";
             }
             if (p.Id == "cleanfast" || p.Id == "rtxlaptop")
