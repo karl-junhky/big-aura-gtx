@@ -1801,6 +1801,29 @@ mod tests {
         assert_eq!(mode.written(), Some(0.5));
     }
 
+    /// Every value of the settings files in LARP_TEST_PRESETS is one the option takes.
+    #[test]
+    fn presets_hold_only_known_values() {
+        let Ok(dir) = std::env::var("LARP_TEST_PRESETS") else { return };
+        let mut bad = Vec::new();
+        for f in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+            if f.extension().is_none_or(|e| e != "ini") {
+                continue;
+            }
+            let name = f.file_name().unwrap().to_string_lossy().into_owned();
+            for e in file::File::parse(&std::fs::read_to_string(&f).unwrap()).entries() {
+                match SETTINGS.iter().find(|s| s.key == e.key) {
+                    None => bad.push(format!("{name}: unknown key {}", e.key)),
+                    Some(s) if parse(s, e.value).is_none() => bad.push(format!(
+                        "{name}: {} = {} (takes {})", e.key, e.value, file::values(s)
+                    )),
+                    _ => {}
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
     #[test]
     fn hdr_refresh_waits_for_transient_hdr_off() {
         assert_eq!(hdr_startup(false, false), HdrStartup::Unavailable);
