@@ -103,6 +103,7 @@ namespace BigAuraLauncher
         private string _upscaler = "auto";
         private bool _keepSettings;
         private bool _detailedLogs;
+        private string _rtMode = "auto"; // auto | on | off
         private bool _autoPullSaves = true;
 
         private readonly List<PresetProfile> _presets;
@@ -654,6 +655,7 @@ namespace BigAuraLauncher
                     else if (k == "upscaler" && IsSupportedUpscaler(v)) _upscaler = NormalizeUpscaler(v);
                     else if (k == "keep_settings") _keepSettings = v == "1";
                     else if (k == "detailed_logs") _detailedLogs = v == "1";
+                    else if (k == "ray_tracing" && (v == "auto" || v == "on" || v == "off")) _rtMode = v;
                     else if (k == "auto_pull_saves") _autoPullSaves = v != "0";
                     else if (k == "dismissed_update") _dismissedUpdateTag = v;
                     else if (k == "pagefile_asked") _pagefileAsked = v == "1";
@@ -672,6 +674,7 @@ namespace BigAuraLauncher
             sb.AppendLine("upscaler = " + _upscaler);
             sb.AppendLine("keep_settings = " + (_keepSettings ? "1" : "0"));
             sb.AppendLine("detailed_logs = " + (_detailedLogs ? "1" : "0"));
+            sb.AppendLine("ray_tracing = " + _rtMode);
             sb.AppendLine("auto_pull_saves = " + (_autoPullSaves ? "1" : "0"));
             if (!string.IsNullOrEmpty(_dismissedUpdateTag))
                 sb.AppendLine("dismissed_update = " + _dismissedUpdateTag);
@@ -1533,6 +1536,13 @@ namespace BigAuraLauncher
             return p.Id == "ghetto" && _vramGb > 0 && _vramGb <= 4.5 ? 3450 : p.CardBudget;
         }
 
+        // Auto keeps ray tracing to Quality. Ghetto drops the passes it needs.
+        private bool UsesHardwareRt(PresetProfile p)
+        {
+            if (!_hasHardwareRt || p.Id == "ghetto" || _rtMode == "off") return false;
+            return _rtMode == "on" || p.Id == "quality";
+        }
+
         private void ApplyEnvironment(ProcessStartInfo psi, PresetProfile p, int fpsLimit, bool detailedLogs)
         {
             var keysToClear = psi.EnvironmentVariables.Keys.Cast<string>()
@@ -1569,7 +1579,8 @@ namespace BigAuraLauncher
 
             // GTX 16xx / non-DXR1.1 & CleanFast/Turbo: proven SoftRT + RDNA1 ambient stand-in.
             // Setting LARP_RT=off + LARP_SOFT_RT=0 causes white haze / overexposure on GTX 1650/1660.
-            if (!_hasHardwareRt || p.Id != "quality")
+            bool hardwareRt = UsesHardwareRt(p);
+            if (!hardwareRt)
             {
                 env["LARP_SOFT_RT"] = "1";
                 env["LARP_SOFT_RT_MISS"] = "1";
@@ -1624,21 +1635,27 @@ namespace BigAuraLauncher
             {
                 foreach (string k in new[] { "LARP_SUN_TILE_PACK", "LARP_WATER_TAPS", "LARP_VRAM_FULL_PCT", "LARP_VRAM_GIVE_BACK", "LARP_COLD_RESIDENCY" })
                     env.Remove(k);
-                env["LARP_SHADER_REPLACE"] = Path.Combine(_engineDir, "shader-replace-gather");
-                env["LARP_RDNA1_AMBIENT_REFLECT"] = "0.60";
-                env["LARP_RDNA1_AMBIENT_AIR"] = "0.80";
-                env["LARP_RDNA1_AMBIENT_ALPHA"] = "0.80";
-                env["LARP_RDNA1_AMBIENT_ROOM"] = "1";
+                if (!hardwareRt)
+                {
+                    env["LARP_SHADER_REPLACE"] = Path.Combine(_engineDir, "shader-replace-gather");
+                    env["LARP_RDNA1_AMBIENT_REFLECT"] = "0.60";
+                    env["LARP_RDNA1_AMBIENT_AIR"] = "0.80";
+                    env["LARP_RDNA1_AMBIENT_ALPHA"] = "0.80";
+                    env["LARP_RDNA1_AMBIENT_ROOM"] = "1";
+                }
                 env["LARP_COMPACT_PACE"] = "1";
                 env["LARP_THIN_PRIORITY"] = "1";
             }
             if (p.Id == "cleanfast" || p.Id == "rtxlaptop")
             {
-                env["LARP_LIGHT_GRID"] = "1";
                 env["LARP_SHADOW_FAR"] = "2";
-                env["LARP_GLASS_SHADE"] = "0.6";
-                // Lone white dots in the reflections of wet roads and puddles at night.
-                env["LARP_REFLECT_SPARKS"] = "1.5";
+                if (!hardwareRt)
+                {
+                    env["LARP_LIGHT_GRID"] = "1";
+                    env["LARP_GLASS_SHADE"] = "0.6";
+                    // Lone white dots in the reflections of wet roads and puddles at night.
+                    env["LARP_REFLECT_SPARKS"] = "1.5";
+                }
             }
             if (ghetto)
             {

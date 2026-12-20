@@ -592,6 +592,7 @@ namespace BigAuraLauncher
         {
             foreach (var kv in _mainCards) kv.Value.RecPill.Visibility = kv.Key == _recommendedPresetId ? Visibility.Visible : Visibility.Hidden;
             foreach (var kv in _wCards) kv.Value.RecPill.Visibility = kv.Key == _recommendedPresetId ? Visibility.Visible : Visibility.Hidden;
+            UpdateRtUi();
             string hint = "Под вашу видеокарту подходит " + Preset(_recommendedPresetId).Title;
             if (_recHint != null) _recHint.Text = hint;
             if (_wRecHint != null) _wRecHint.Text = hint;
@@ -931,6 +932,52 @@ namespace BigAuraLauncher
 
         // ===================== SETTINGS PAGE =====================
 
+        private readonly List<RadioButton> _rtSegs = new List<RadioButton>();
+        private TextBlock _rtText;
+
+        private UIElement BuildRayTracingCard()
+        {
+            var sp = new StackPanel();
+            sp.Children.Add(new TextBlock { Text = "Трассировка лучей (RT)", FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = T.B(T.Fg) });
+            _rtText = new TextBlock { FontSize = 12, Foreground = T.B(T.Muted), Margin = new Thickness(0, 3, 0, 0), TextWrapping = TextWrapping.Wrap };
+            sp.Children.Add(_rtText);
+            var segs = new StackPanel { Orientation = Orientation.Horizontal };
+            string[] labels = { "Авто", "Вкл", "Выкл" }, values = { "auto", "on", "off" };
+            for (int i = 0; i < values.Length; i++)
+            {
+                string v = values[i];
+                var rb = new RadioButton { Content = labels[i], GroupName = "rt", IsChecked = v == _rtMode };
+                rb.SetResourceReference(StyleProperty, "Seg");
+                rb.Checked += delegate { _rtMode = v; if (!_inSetup) SaveLauncherConfig(); };
+                _rtSegs.Add(rb);
+                segs.Children.Add(rb);
+            }
+            sp.Children.Add(new Border
+            {
+                Background = T.B(T.Panel),
+                BorderBrush = T.B(T.Border),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(4),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Margin = new Thickness(0, 14, 0, 0),
+                Child = segs
+            });
+            UpdateRtUi();
+            var card = Ui.Card(sp);
+            card.Margin = new Thickness(0, 14, 0, 0);
+            return card;
+        }
+
+        private void UpdateRtUi()
+        {
+            if (_rtText == null) return;
+            _rtText.Text = _hasHardwareRt
+                ? "«Авто»: RT только в Quality. «Вкл» снижает FPS и занимает больше видеопамяти, в Ghetto не действует. Первый запуск после смены дольше: игра собирает шейдеры."
+                : "Нужна видеокарта RTX, RX 6000 и новее или Intel Arc. На вашей работает облегчённый свет без RT.";
+            foreach (var rb in _rtSegs) rb.IsEnabled = _hasHardwareRt;
+        }
+
         private UIElement BuildSettingsPage()
         {
             var st = new StackPanel { Margin = new Thickness(0, 10, 8, 24) };
@@ -972,6 +1019,8 @@ namespace BigAuraLauncher
 
             // Resolution & native render scale
             st.Children.Add(BuildResolutionSettingsCard());
+
+            st.Children.Add(BuildRayTracingCard());
 
             // switches
             var sw = new StackPanel();
