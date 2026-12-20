@@ -4939,7 +4939,9 @@ impl State {
             crate::ghetto::note(cat);
             return true;
         }
-        if !p.compute && self.depth_only_size.0 != 0 {
+        // Never a draw whose shaders store (UAV writes are not a picture), as `masked_out_with` does.
+        let stores = || p.stages.iter().any(|s| s.translated().stores || s.translated().stores_images);
+        if !p.compute && self.depth_only_size.0 != 0 && !stores() {
             let square = self.viewports.first().is_some_and(|vp| vp.Width >= 1.0 && vp.Width == vp.Height);
             if crate::ghetto::shadows_on() && square {
                 crate::ghetto::note(crate::ghetto::SHADOWS);

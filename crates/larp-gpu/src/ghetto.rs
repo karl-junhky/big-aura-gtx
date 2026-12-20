@@ -103,13 +103,14 @@ pub(crate) fn note(cat: usize) {
     COUNTS[cat.min(MAX_CATS - 1)].fetch_add(1, Ordering::Relaxed);
 }
 
-/// Category of a listed shader among `hashes`, if any.
+/// Category of a listed shader among `hashes`, if any. No allocation: the list was lower-cased at load, shader
+/// hashes are lower-case hex, and a variant's suffix (`<hash>-quad-mask`) is cut to its first 16 digits.
 pub(crate) fn listed<'a>(hashes: impl Iterator<Item = &'a str>) -> Option<usize> {
     let c = config();
     if c.by_hash.is_empty() {
         return None;
     }
-    hashes.into_iter().find_map(|h| c.by_hash.get(h).or_else(|| c.by_hash.get(&h.to_ascii_lowercase())).copied())
+    hashes.into_iter().find_map(|h| c.by_hash.get(h.get(..16).unwrap_or(h)).copied())
 }
 
 /// Whether a depth-only draw of `count` vertices/indices is a tiny one to drop.
@@ -162,5 +163,6 @@ mod tests {
         assert!(!enabled());
         assert!(!tiny(1));
         assert_eq!(listed(["3592426e3e9142d8"].into_iter()), None);
+        assert_eq!(listed(["3592426e3e9142d8-quad-mask"].into_iter()), None);
     }
 }
