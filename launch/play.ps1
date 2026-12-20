@@ -47,6 +47,7 @@ param(
     [switch]$Ghetto,
     [string]$Upscaler = '',
     [string]$Cores = '',
+    [ValidateSet('series-s', 'series-x')][string]$Console = 'series-s',
     [switch]$NoGrid,
     [switch]$NoBgEcores
 )
@@ -243,7 +244,7 @@ if ($Prepare) {
 }
 
 $titleExe = Join-Path $gameDir 'game_scarlett_master.exe'
-$logsDir = Join-Path $root ("logs\{0}-{1}p-card{2}" -f (Get-Date -Format 'yyyyMMdd-HHmmss'), [int][math]::Round(1920 * $Scale), $CardBudget)
+$logsDir = Join-Path $root ("logs\{0}-{1}p-card{2}{3}" -f (Get-Date -Format 'yyyyMMdd-HHmmss'), [int][math]::Round(1920 * $Scale), $CardBudget, $(if ($Console -eq 'series-x') { '-seriesx' } else { '' }))
 New-Item -ItemType Directory -Force -Path $logsDir | Out-Null
 
 # Automatic save backup before each launch
@@ -266,15 +267,20 @@ if (-not $KeepSettings -and (Test-Path -LiteralPath $presetPath)) {
     Copy-Item -LiteralPath $presetPath -Destination $settingsPath -Force
 }
 
+# Without a size given, Series X starts at 3840x2160. A size picked in F10 stays.
+if ($Console -eq 'series-x' -and -not ((Test-Path -LiteralPath $settingsPath) -and (Select-String -LiteralPath $settingsPath -Pattern '^\s*resolution\s*=\s*\d' -Quiet))) {
+    $env:LARP_RESOLUTION = '1920x1080'
+}
+
 $argList = @(
     'run', "`"$titleExe`"",
-    '--execute', '--console', 'series-s',
+    '--execute', '--console', $Console,
     '--stream-budget', "$StreamBudget",
     '--card-budget', "$CardBudget",
     '--', '-skipToIIS'
 )
 
-Write-Host ("big-aura | {0}p -> 1080p | Card {1} MB | Stream {2} MB | Preset: {3}" -f [int][math]::Round(1920 * $Scale), $CardBudget, $StreamBudget, $IniName)
+Write-Host ("big-aura | {0}p -> 1080p | Card {1} MB | Stream {2} MB | Preset: {3} | {4}" -f [int][math]::Round(1920 * $Scale), $CardBudget, $StreamBudget, $IniName, $Console)
 Write-Host ("Hotkeys: F9 = FPS overlay | F10 = Settings | F11 = Dismiss banner | Logs: {0}" -f $logsDir)
 
 $p = Start-Process -FilePath $exe -ArgumentList $argList -WorkingDirectory $engine -NoNewWindow -PassThru `

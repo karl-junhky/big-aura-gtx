@@ -978,6 +978,82 @@ namespace BigAuraLauncher
             foreach (var rb in _rtSegs) rb.IsEnabled = _hasHardwareRt;
         }
 
+        private TextBlock _consoleText;
+
+        private UIElement BuildConsoleCard()
+        {
+            var sp = new StackPanel();
+            sp.Children.Add(new TextBlock { Text = "Режим консоли", FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = T.B(T.Fg) });
+            _consoleText = new TextBlock { FontSize = 12, Foreground = T.B(T.Muted), Margin = new Thickness(0, 3, 0, 0), TextWrapping = TextWrapping.Wrap };
+            sp.Children.Add(_consoleText);
+            var segs = new StackPanel { Orientation = Orientation.Horizontal };
+            string[] labels = { "Xbox Series S", "Xbox Series X" }, values = { "series-s", "series-x" };
+            for (int i = 0; i < values.Length; i++)
+            {
+                string v = values[i];
+                var rb = new RadioButton { Content = labels[i], GroupName = "console", IsChecked = v == _console };
+                rb.SetResourceReference(StyleProperty, "Seg");
+                rb.Checked += delegate { _console = v; UpdateConsoleUi(); UpdateResolutionUi(); if (!_inSetup) SaveLauncherConfig(); };
+                segs.Children.Add(rb);
+            }
+            sp.Children.Add(new Border
+            {
+                Background = T.B(T.Panel),
+                BorderBrush = T.B(T.Border),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(4),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Margin = new Thickness(0, 14, 0, 0),
+                Child = segs
+            });
+            UpdateConsoleUi();
+            var card = Ui.Card(sp);
+            card.Margin = new Thickness(0, 14, 0, 0);
+            return card;
+        }
+
+        private void UpdateConsoleUi()
+        {
+            if (_consoleText == null) return;
+            _consoleText.Text = _console == "series-x"
+                ? "Игра считает, что запущена на Series X. Режим новый, проверен мало. Нужно больше видеопамяти: на картах до 8 ГБ возможны фризы. Графику, заданную профилем, режим не повышает. Первый запуск может быть дольше."
+                : "Игра считает, что запущена на Series S: меньше видеопамяти. Подходит для карт до 8 ГБ.";
+        }
+
+        private UIElement BuildCoresCard()
+        {
+            var sp = new StackPanel();
+            sp.Children.Add(new TextBlock { Text = "Ядра процессора", FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = T.B(T.Fg) });
+            var text = new TextBlock { FontSize = 12, Foreground = T.B(T.Muted), Margin = new Thickness(0, 3, 0, 0), TextWrapping = TextWrapping.Wrap };
+            sp.Children.Add(text);
+            var segs = new StackPanel { Orientation = Orientation.Horizontal };
+            string[] labels = { "Авто", "Все ядра", "Только быстрые" }, values = { "auto", "free", "fast" };
+            for (int i = 0; i < values.Length; i++)
+            {
+                string v = values[i];
+                var rb = new RadioButton { Content = labels[i], GroupName = "cores", IsChecked = v == _coresMode };
+                rb.SetResourceReference(StyleProperty, "Seg");
+                rb.Checked += delegate { _coresMode = v; if (!_inSetup) SaveLauncherConfig(); };
+                segs.Children.Add(rb);
+            }
+            sp.Children.Add(new Border
+            {
+                Background = T.B(T.Panel),
+                BorderBrush = T.B(T.Border),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(4),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Margin = new Thickness(0, 14, 0, 0),
+                Child = segs
+            });
+            text.Text = "Для процессоров Intel с большими и малыми ядрами. «Авто»: если больших ядер четыре или меньше, игра получает все, иначе только большие. Если FPS низкий, сравните «Все ядра» и «Только быстрые» в одном месте города.";
+            var card = Ui.Card(sp);
+            card.Margin = new Thickness(0, 14, 0, 0);
+            return card;
+        }
+
         private UIElement BuildSettingsPage()
         {
             var st = new StackPanel { Margin = new Thickness(0, 10, 8, 24) };
@@ -1020,7 +1096,11 @@ namespace BigAuraLauncher
             // Resolution & native render scale
             st.Children.Add(BuildResolutionSettingsCard());
 
+            st.Children.Add(BuildConsoleCard());
+
             st.Children.Add(BuildRayTracingCard());
+
+            st.Children.Add(BuildCoresCard());
 
             // switches
             var sw = new StackPanel();

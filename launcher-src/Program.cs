@@ -74,7 +74,7 @@ namespace BigAuraLauncher
     /// </summary>
     public partial class MainWindow : Window
     {
-        public const string Version = "1.0.8";
+        public const string Version = "1.0.9";
         private const string DonateUrl = "https://www.donationalerts.com/r/shhriff";
         private const string ReleasesUrl = "https://github.com/karl-junhky/big-aura-gtx/releases";
         private const string LatestReleaseApiUrl = "https://api.github.com/repos/karl-junhky/big-aura-gtx/releases/latest";
@@ -104,6 +104,8 @@ namespace BigAuraLauncher
         private bool _keepSettings;
         private bool _detailedLogs;
         private string _rtMode = "auto"; // auto | on | off
+        private string _coresMode = "auto"; // auto | free | fast: LARP_CORES, auto lets the engine decide
+        private string _console = "series-s"; // series-s | series-x: the console the game thinks it runs on
         private bool _autoPullSaves = true;
 
         private readonly List<PresetProfile> _presets;
@@ -193,9 +195,9 @@ namespace BigAuraLauncher
                     CardBudget = 3450, StreamBudget = 850, CardOver = 3, KeepSmall = 48, KeptMips = 24,
                     CardCopiesMb = 128, TexBlock = 16, CopySlabMb = 2, CardHeapMb = 32,
                     RenderText = "720p→1080p",
-                    CityText = "15%",
+                    CityText = "10%",
                     WhySummary = "Для видеокарт с 4 GB VRAM (GTX 1650) или слабых систем, где игра упирается в нехватку видеопамяти и процессора в плотном городе.",
-                    Specs = new[] { "Рендер 1280×720 → 1080p (FSR Balanced)", "CardBudget 3450 MB · Stream 850 MB", "Толпа 15% · трафик 15% · lod_scale 0.4", "SoftRT + бережный бюджет VRAM под 4 GB" },
+                    Specs = new[] { "Рендер 1280×720 → 1080p (FSR Balanced)", "CardBudget 3450 MB · Stream 850 MB", "Толпа 10% · трафик 10% · lod_scale 0.5", "SoftRT + бережный бюджет VRAM под 4 GB" },
                     TipText = "Выбирайте для 4 GB видеокарт (GTX 1650) или при предупреждении VRAM FULL. Картинка остаётся чистой (720p, без VRS), но машин и пешеходов меньше."
                 },
                 new PresetProfile
@@ -229,9 +231,9 @@ namespace BigAuraLauncher
                     CardBudget = 4700, StreamBudget = 800, CardOver = 3, KeepSmall = 64, KeptMips = 32,
                     CardCopiesMb = 192, TexBlock = 16, CopySlabMb = 2, CardHeapMb = 32,
                     RenderText = "720p→1080p DLSS",
-                    CityText = "35%",
+                    CityText = "25%",
                     WhySummary = "CleanFast под ноутбуки с RTX: та же чистая картинка, но апскейл через DLSS вместо FSR, бюджет видеопамяти с запасом под экран ноутбука и меньше толпы и трафика, чтобы разгрузить процессор. В логах такого ноутбука упор в CPU (prep 24–30 мс), а не в видеокарту.",
-                    Specs = new[] { "Рендер 1280×720 → 1080p (DLSS)", "CardBudget 4700 MB · Stream 800 MB", "Толпа 35% · трафик 35% · GI medium", "Свет по сетке сцены · дальние тени · лимит 40 FPS" },
+                    Specs = new[] { "Рендер 1280×720 → 1080p (DLSS)", "CardBudget 4700 MB · Stream 800 MB", "Толпа 25% · трафик 25% · GI medium", "Свет по сетке сцены · дальние тени · лимит 40 FPS" },
                     TipText = "Включите в MSI Center сценарий Extreme Performance, играйте от розетки и закройте браузер: у игры 9–10 GB в ОЗУ, на 16 GB остаётся меньше 1 GB. Разгон видеокарты тут почти ничего не даст, FPS держит процессор. Подробности: docs\\LAPTOP-RTX.md."
                 },
                 new PresetProfile
@@ -247,9 +249,9 @@ namespace BigAuraLauncher
                     CardBudget = 4700, StreamBudget = 700, CardOver = 3, KeepSmall = 64, KeptMips = 32,
                     CardCopiesMb = 192, TexBlock = 16, CopySlabMb = 2, CardHeapMb = 32,
                     RenderText = "625p→1080p DLSS",
-                    CityText = "20%",
-                    WhySummary = "Для случая, когда CleanFast всё равно упирается в процессор. Толпа и трафик 20%, без света по сетке (он тратит CPU-потоки), тени от солнца low, меньше обновлений текстур за кадр. Картинка чуть проще, но тени и свет остаются, как в CleanFast.",
-                    Specs = new[] { "Рендер 1114×626 → 1080p (DLSS)", "CardBudget 4700 MB · Stream 700 MB", "Толпа 20% · трафик 20% · lod_scale 0.5", "Без света по сетке · тени солнца low · лимит 40 FPS" },
+                    CityText = "10%",
+                    WhySummary = "Для случая, когда CleanFast всё равно упирается в процессор. Толпа и трафик 10%, без света по сетке (он тратит CPU-потоки), тени от солнца low, меньше обновлений текстур за кадр. Картинка чуть проще, но тени и свет остаются, как в CleanFast.",
+                    Specs = new[] { "Рендер 1114×626 → 1080p (DLSS)", "CardBudget 4700 MB · Stream 700 MB", "Толпа 10% · трафик 10% · lod_scale 0.5", "Без света по сетке · тени солнца low · лимит 40 FPS" },
                     TipText = "Если и здесь FPS не растёт, дело в системе, а не в настройках игры: режим питания ноутбука, одноканальная ОЗУ, нехватка свободной памяти. Запустите CHECK-MY-PC.cmd и пришлите вывод."
                 },
                 new PresetProfile
@@ -656,6 +658,8 @@ namespace BigAuraLauncher
                     else if (k == "keep_settings") _keepSettings = v == "1";
                     else if (k == "detailed_logs") _detailedLogs = v == "1";
                     else if (k == "ray_tracing" && (v == "auto" || v == "on" || v == "off")) _rtMode = v;
+                    else if (k == "cores" && (v == "auto" || v == "free" || v == "fast")) _coresMode = v;
+                    else if (k == "console" && (v == "series-s" || v == "series-x")) _console = v;
                     else if (k == "auto_pull_saves") _autoPullSaves = v != "0";
                     else if (k == "dismissed_update") _dismissedUpdateTag = v;
                     else if (k == "pagefile_asked") _pagefileAsked = v == "1";
@@ -675,6 +679,8 @@ namespace BigAuraLauncher
             sb.AppendLine("keep_settings = " + (_keepSettings ? "1" : "0"));
             sb.AppendLine("detailed_logs = " + (_detailedLogs ? "1" : "0"));
             sb.AppendLine("ray_tracing = " + _rtMode);
+            sb.AppendLine("cores = " + _coresMode);
+            sb.AppendLine("console = " + _console);
             sb.AppendLine("auto_pull_saves = " + (_autoPullSaves ? "1" : "0"));
             if (!string.IsNullOrEmpty(_dismissedUpdateTag))
                 sb.AppendLine("dismissed_update = " + _dismissedUpdateTag);
@@ -804,7 +810,7 @@ namespace BigAuraLauncher
             int ow, oh, rw, rh; double sc; string up;
             GetEffectiveResolution(out ow, out oh, out rw, out rh, out sc, out up);
             bool isNative = Math.Abs(sc - 1.0) < 0.001;
-            if (isNative)
+            if (isNative && _console == "series-s")
             {
                 bool allowedOut = (ow == 1280 && (oh == 720 || oh == 800)) ||
                                   (ow == 1664 && oh == 936) ||
@@ -1447,19 +1453,20 @@ namespace BigAuraLauncher
                     if (File.Exists(settingsPath) && !File.Exists(firstBak)) File.Copy(settingsPath, firstBak, true);
                     File.Copy(presetIni, settingsPath, true);
                 }
+                RepairSettings(settingsPath);
 
                 int effOw, effOh, effRw, effRh; double effSc; string effUp;
                 GetEffectiveResolution(out effOw, out effOh, out effRw, out effRh, out effSc, out effUp);
-                string logDir = Path.Combine(_rootDir, "logs", string.Format("{0}-{1}p-card{2}",
-                    DateTime.Now.ToString("yyyyMMdd-HHmmss"), effRh, CardBudgetFor(p)));
+                string logDir = Path.Combine(_rootDir, "logs", string.Format("{0}-{1}p-card{2}{3}",
+                    DateTime.Now.ToString("yyyyMMdd-HHmmss"), effRh, CardBudgetFor(p), _console == "series-x" ? "-seriesx" : ""));
                 Directory.CreateDirectory(logDir);
 
                 string titleExe = Path.Combine(_gameDir, "game_scarlett_master.exe");
                 var psi = new ProcessStartInfo
                 {
                     FileName = EngineFor(p),
-                    Arguments = string.Format("run \"{0}\" --execute --console series-s --stream-budget {1} --card-budget {2} -- -skipToIIS",
-                        titleExe, p.StreamBudget, CardBudgetFor(p)),
+                    Arguments = string.Format("run \"{0}\" --execute --console {3} --stream-budget {1} --card-budget {2} -- -skipToIIS",
+                        titleExe, p.StreamBudget, CardBudgetFor(p), _console),
                     WorkingDirectory = _engineDir,
                     UseShellExecute = false,
                     CreateNoWindow = true,
@@ -1543,6 +1550,73 @@ namespace BigAuraLauncher
             return _rtMode == "on" || p.Id == "quality";
         }
 
+        /// <summary>
+        /// The engine ignores a value that is not on its list and runs with the default, which is 100% crowd and traffic.
+        /// Profiles up to v1.0.8 wrote such values (15%, 20%, 35%), and they stay in the file when F10 settings are kept.
+        /// </summary>
+        internal static string RepairSettingLine(string line)
+        {
+            int eq = line.IndexOf('=');
+            if (eq <= 0) return line;
+            string key = line.Substring(0, eq).Trim(), value = line.Substring(eq + 1).Trim();
+            double[] allowed;
+            bool percent = false, nearest = false;
+            switch (key)
+            {
+                case "crowd_density":
+                case "traffic_density": allowed = new double[] { 0, 10, 25, 40, 50, 65, 75, 85, 100, 125, 150 }; percent = true; break;
+                case "max_tex_upgrades_per_frame": allowed = new double[] { 1, 2, 5, 10, 20, 40 }; break;
+                case "upscaler_sharpening": allowed = new double[] { 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1 }; nearest = true; break;
+                case "small_cull_threshold": allowed = new double[] { 0, 0.5, 1, 2, 4 }; break;
+                case "lod_scale":
+                case "grass_lod": allowed = new double[] { 0.25, 0.5, 0.75, 1, 1.5, 2, 4 }; nearest = true; break;
+                default: return line;
+            }
+            // "0.35" is the engine's other way to write 35%.
+            if (percent && !value.EndsWith("%")) return line;
+            double v;
+            if (!double.TryParse(value.TrimEnd('%'), NumberStyles.Float, CultureInfo.InvariantCulture, out v)) return line;
+            if (allowed.Any(a => Math.Abs(a - v) < 0.0001)) return line;
+            double best = nearest ? allowed.OrderBy(a => Math.Abs(a - v)).First()
+                                  : allowed.Where(a => a < v).DefaultIfEmpty(allowed[0]).Max();
+            return line.Substring(0, eq) + "= " + best.ToString(CultureInfo.InvariantCulture) + (percent ? "%" : "");
+        }
+
+        private static void RepairSettings(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return;
+                string old = File.ReadAllText(path);
+                string now = string.Join("\n", old.Split('\n').Select(l =>
+                    l.EndsWith("\r") ? RepairSettingLine(l.Substring(0, l.Length - 1)) + "\r" : RepairSettingLine(l)));
+                if (now != old) File.WriteAllText(path, now, new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// Auto is 1080p. Without a size given, Series X starts at 3840x2160, and the game keeps its last size in its
+        /// own save, so a 4K run would carry over to Series S. A size picked in F10 stays when F10 settings are kept.
+        /// </summary>
+        private bool PinsDefaultOutput()
+        {
+            if (!_keepSettings) return true;
+            if (_console != "series-x") return false;
+            try
+            {
+                string ini = Path.Combine(_dataDir, "7952987A", "settings.ini");
+                foreach (string line in File.ReadAllLines(ini))
+                {
+                    int eq = line.IndexOf('=');
+                    if (eq > 0 && line.Substring(0, eq).Trim() == "resolution")
+                        return line.Substring(eq + 1).Trim().ToLowerInvariant() == "default";
+                }
+            }
+            catch { }
+            return true;
+        }
+
         private void ApplyEnvironment(ProcessStartInfo psi, PresetProfile p, int fpsLimit, bool detailedLogs)
         {
             var keysToClear = psi.EnvironmentVariables.Keys.Cast<string>()
@@ -1558,6 +1632,8 @@ namespace BigAuraLauncher
             env["LARP_FRAME_RATE"] = fpsLimit.ToString(inv);
             if (_outputResolution != "auto")
                 env["LARP_RESOLUTION"] = _outputResolution;
+            else if (PinsDefaultOutput())
+                env["LARP_RESOLUTION"] = "1920x1080";
             if (_renderScale != "auto")
                 env["LARP_UPSCALER_SCALE"] = _renderScale;
             else if (!_keepSettings)
@@ -1597,6 +1673,7 @@ namespace BigAuraLauncher
             // LARP_PIPELINE_WORKERS stays unset: the engine sizes its shader compilers by CPU and free RAM. Two fixed ones
             // left a first start without a shader cache waiting for shaders in the world.
             env["LARP_THIN_THREADS"] = ComputeThinThreads().ToString(inv);
+            if (_coresMode != "auto") env["LARP_CORES"] = _coresMode;
             env["LARP_COMPILE_RAM_LOW_MB"] = "1024";
             env["LARP_DSTORAGE_CACHE_GB"] = "20";
 
