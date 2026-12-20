@@ -54,11 +54,12 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $engine = Join-Path $root 'engine'
-$exe = Join-Path $engine 'aura.exe'
+# Ghetto has an engine of its own: the draws it leaves out are not in aura.exe
+$exe = Join-Path $engine $(if ($Ghetto) { 'aura-ghetto.exe' } else { 'aura.exe' })
 if (-not (Test-Path -LiteralPath $exe)) {
     throw "Engine binary not found: $exe"
 }
-if (Get-Process aura, vodka, pivo -ErrorAction SilentlyContinue) {
+if (Get-Process aura, aura-ghetto, vodka, pivo -ErrorAction SilentlyContinue) {
     throw 'Game is already running. Close it before launching.'
 }
 
@@ -217,10 +218,11 @@ if ($Tuned39) {
     $env:LARP_LIGHT_GRID = '1'
     $env:LARP_SHADOW_FAR = '2'
     $env:LARP_GLASS_SHADE = '0.6'
+    $env:LARP_REFLECT_SPARKS = '1.5'   # lone white dots in the reflections of wet roads and puddles at night
 }
 if ($NoGrid) {
     # RTX Laptop Lite: the scene-grid light costs CPU threads, the CPU is the limit there
-    foreach ($k in 'LARP_LIGHT_GRID', 'LARP_SHADOW_FAR', 'LARP_GLASS_SHADE') { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
+    foreach ($k in 'LARP_LIGHT_GRID', 'LARP_SHADOW_FAR', 'LARP_GLASS_SHADE', 'LARP_REFLECT_SPARKS') { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
 }
 # Optional: -Upscaler dlss|xess|fsr, -Cores fast|primary|title|free, -NoBgEcores (hybrid Intel CPUs)
 if ($Upscaler) { $env:LARP_UPSCALER = $Upscaler }

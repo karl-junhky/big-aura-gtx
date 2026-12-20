@@ -57,7 +57,7 @@ Say '--- Defender exclusions (scanning the game cache slows streaming) ---'
 $mp = Get-MpPreference
 if ($mp) { Say ('Excluded paths: ' + $(if ($mp.ExclusionPath) { $mp.ExclusionPath -join '; ' } else { 'none' })) } else { Say 'Could not read (needs Administrator).' }
 
-$aura = Get-Process aura -ErrorAction SilentlyContinue
+$aura = Get-Process aura, aura-ghetto -ErrorAction SilentlyContinue
 Say ''
 Say ('aura.exe running: ' + $(if ($aura) { 'yes' } else { 'NO - run this again while the game is in the world' }))
 

@@ -72,7 +72,9 @@ namespace BigAuraLauncher
         private CheckBox _keepSwitch, _logsSwitch;
 
         // updates
-        private Button _updateDownloadBtn;
+        private Button _updateDownloadBtn, _updateCheckBtn;
+        private TextBlock _updateCheckIcon, _updateCheckText;
+        private Spinner _updateCheckSpinner;
         private Border _updateBanner;
         private TextBlock _updateBannerTitle, _updateBannerSub;
 
@@ -139,6 +141,10 @@ namespace BigAuraLauncher
             _updateDownloadBtn.Click += delegate { PromptOrDownloadUpdate(); };
             DockPanel.SetDock(_updateDownloadBtn, Dock.Bottom);
             side.Children.Add(_updateDownloadBtn);
+
+            _updateCheckBtn = BuildUpdateCheckButton();
+            DockPanel.SetDock(_updateCheckBtn, Dock.Bottom);
+            side.Children.Add(_updateCheckBtn);
 
             var navStack = new StackPanel();
             AddNav(navStack, Glyph.Play, "Играть");
@@ -1179,6 +1185,36 @@ namespace BigAuraLauncher
             return btn;
         }
 
+        /// <summary>Always in the sidebar; the green download button takes its place once an update is found.</summary>
+        private Button BuildUpdateCheckButton()
+        {
+            var icon = new Grid { Height = 20 };
+            _updateCheckIcon = new TextBlock { Text = Glyph.Refresh, FontFamily = T.Icons, FontSize = 17, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            _updateCheckSpinner = new Spinner(18, T.Accent) { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            icon.Children.Add(_updateCheckIcon);
+            icon.Children.Add(_updateCheckSpinner);
+            _updateCheckText = new TextBlock { FontSize = 9.5, LineHeight = 11.5, LineStackingStrategy = LineStackingStrategy.BlockLineHeight, TextAlignment = TextAlignment.Center, Margin = new Thickness(0, 5, 0, 0) };
+            var sp = new StackPanel();
+            sp.Children.Add(icon);
+            sp.Children.Add(_updateCheckText);
+            var btn = new Button { Content = sp, Height = 62, Width = 76, Padding = new Thickness(2), Margin = new Thickness(0, 0, 0, 6), ToolTip = "Проверить обновления на GitHub (сейчас v" + Version + ")" };
+            btn.SetResourceReference(StyleProperty, "Btn.Ghost");
+            btn.Click += delegate { CheckForUpdatesAsync(true); };
+            _updateCheckText.Text = UpdateCheckLabel;
+            return btn;
+        }
+
+        private const string UpdateCheckLabel = "Проверить\nобновления";
+
+        private void SetUpdateCheckBusy(bool busy)
+        {
+            if (_updateCheckBtn == null) return;
+            _updateCheckBtn.IsEnabled = !busy;
+            _updateCheckIcon.Visibility = busy ? Visibility.Hidden : Visibility.Visible;
+            _updateCheckText.Text = busy ? "Проверяем\nGitHub…" : UpdateCheckLabel;
+            if (busy) _updateCheckSpinner.Start(); else _updateCheckSpinner.Stop();
+        }
+
         private Border BuildUpdateBanner()
         {
             var g = new Grid();
@@ -1247,6 +1283,7 @@ namespace BigAuraLauncher
 
         private void OnUpdateAvailableChanged(bool showBannerNow)
         {
+            if (_updateCheckBtn != null) _updateCheckBtn.Visibility = _availableUpdate == null ? Visibility.Visible : Visibility.Collapsed;
             if (_availableUpdate == null)
             {
                 if (_updateDownloadBtn != null) _updateDownloadBtn.Visibility = Visibility.Collapsed;

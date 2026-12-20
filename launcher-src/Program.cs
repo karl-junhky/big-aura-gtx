@@ -75,7 +75,7 @@ namespace BigAuraLauncher
     /// </summary>
     public partial class MainWindow : Window
     {
-        public const string Version = "1.0.6";
+        public const string Version = "1.0.7";
         private const string DonateUrl = "https://www.donationalerts.com/r/shhriff";
         private const string ReleasesUrl = "https://github.com/karl-junhky/big-aura-gtx/releases";
         private const string LatestReleaseApiUrl = "https://api.github.com/repos/karl-junhky/big-aura-gtx/releases/latest";
@@ -117,6 +117,7 @@ namespace BigAuraLauncher
         private string _dismissedUpdateTag = "";
         private UpdateInfo _availableUpdate;
         private bool _checkingUpdate;
+        private bool _manualCheck;
         private bool _updating;
 
         public MainWindow(bool setup)
@@ -176,7 +177,7 @@ namespace BigAuraLauncher
                     RenderText = "720p→1080p",
                     CityText = "50%",
                     WhySummary = "Оптимальный баланс между чёткой картинкой и стабильными 30–40+ FPS на 6 GB картах. Без мыла VRS, с новым светом по сетке сцены, дальними тенями и плотной укладкой видеопамяти против фризов.",
-                    Specs = new[] { "Рендер 1280×720 → 1080p (FSR Balanced)", "CardBudget 4850 MB · Stream 800 MB", "Толпа 50% · трафик 50% · GI medium", "Новый свет · тени до 350 м · HeapTight" },
+                    Specs = new[] { "Рендер 1280×720 → 1080p (FSR Balanced)", "CardBudget 4850 MB · Stream 800 MB", "Толпа 50% · трафик 50% · GI medium", "Новый свет · тени до 350 м · без белых искр ночью" },
                     TipText = "Для GTX 1660 SUPER: лёгкий разгон GPU (+120 Core / +600 Mem / PL 108%) поднимает город с 23–26 до 30–40 FPS. Встроенный FrameGen на 6 GB лучше не включать — съедает VRAM."
                 },
                 new PresetProfile
@@ -1378,7 +1379,7 @@ namespace BigAuraLauncher
                 {
                     var psi = new ProcessStartInfo
                     {
-                        FileName = _auraExe,
+                        FileName = EngineFor(p),
                         Arguments = "prepare-shaders --prepare-mode balanced",
                         WorkingDirectory = _engineDir,
                         UseShellExecute = false
@@ -1410,7 +1411,7 @@ namespace BigAuraLauncher
         {
             if (_isBusy || !ValidateReadyForRun()) return;
 
-            if (Process.GetProcessesByName("aura").Length > 0 || Process.GetProcessesByName("vodka").Length > 0 ||
+            if (Process.GetProcessesByName("aura").Length > 0 || Process.GetProcessesByName("aura-ghetto").Length > 0 || Process.GetProcessesByName("vodka").Length > 0 ||
                 Process.GetProcessesByName("pivo").Length > 0)
             {
                 ShowDialog("Игра уже запущена", "Сначала закройте текущую сессию игры, затем запускайте снова.", Glyph.Warning, T.Warn, "Понятно", null);
@@ -1454,7 +1455,7 @@ namespace BigAuraLauncher
                 string titleExe = Path.Combine(_gameDir, "game_scarlett_master.exe");
                 var psi = new ProcessStartInfo
                 {
-                    FileName = _auraExe,
+                    FileName = EngineFor(p),
                     Arguments = string.Format("run \"{0}\" --execute --console series-s --stream-budget {1} --card-budget {2} -- -skipToIIS",
                         titleExe, p.StreamBudget, CardBudgetFor(p)),
                     WorkingDirectory = _engineDir,
@@ -1520,6 +1521,12 @@ namespace BigAuraLauncher
         private int FpsLimitFor(PresetProfile p)
         {
             return p.Id == "ghetto" && _fpsLimit > 0 && _fpsLimit < 60 ? 60 : _fpsLimit;
+        }
+
+        /// <summary>Ghetto has an engine of its own: the draws it leaves out are not in aura.exe.</summary>
+        private string EngineFor(PresetProfile p)
+        {
+            return p.Id == "ghetto" ? Path.Combine(_engineDir, "aura-ghetto.exe") : _auraExe;
         }
 
         private int CardBudgetFor(PresetProfile p)
@@ -1629,6 +1636,8 @@ namespace BigAuraLauncher
                 env["LARP_LIGHT_GRID"] = "1";
                 env["LARP_SHADOW_FAR"] = "2";
                 env["LARP_GLASS_SHADE"] = "0.6";
+                // Lone white dots in the reflections of wet roads and puddles at night.
+                env["LARP_REFLECT_SPARKS"] = "1.5";
             }
             if (ghetto)
             {
@@ -1641,10 +1650,11 @@ namespace BigAuraLauncher
 
         private bool ValidateReadyForRun()
         {
-            if (!File.Exists(_auraExe))
+            string engineExe = EngineFor(Preset(_selectedPresetId));
+            if (!File.Exists(engineExe))
             {
                 if (ShowDialog("Не найден движок",
-                    "Рядом с big-aura.exe нет папки engine\\aura.exe. Если вы скачали только EXE — распакуйте полный архив сборки и запускайте лаунчер из него.",
+                    "Рядом с big-aura.exe нет файла engine\\" + Path.GetFileName(engineExe) + ". Если вы скачали только EXE — распакуйте полный архив сборки и запускайте лаунчер из него.",
                     Glyph.Error, T.Danger, "Открыть Releases", "Закрыть"))
                     OpenUrl(ReleasesUrl);
                 return false;
@@ -1799,13 +1809,18 @@ namespace BigAuraLauncher
 
         private void CheckForUpdatesAsync(bool manual)
         {
-            if (_checkingUpdate || _updating) return;
+            if (_updating) return;
+            // A click during the silent check at the start is answered by that check.
+            if (manual) { _manualCheck = true; SetUpdateCheckBusy(true); }
+            if (_checkingUpdate) return;
             _checkingUpdate = true;
-            if (manual) Toast(Glyph.Refresh, "Проверяем обновления на GitHub…", T.Info);
 
             Task.Run(() => FetchLatestRelease()).ContinueWith(t => Dispatcher.BeginInvoke(new Action(() =>
             {
                 _checkingUpdate = false;
+                manual = _manualCheck;
+                _manualCheck = false;
+                SetUpdateCheckBusy(false);
                 UpdateInfo found = null;
                 try { found = t.Result; } catch { }
 
@@ -1826,6 +1841,7 @@ namespace BigAuraLauncher
                         SaveLauncherConfig();
                     }
                     OnUpdateAvailableChanged(manual);
+                    if (manual) PromptOrDownloadUpdate();
                 }
                 else
                 {
