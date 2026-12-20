@@ -396,10 +396,11 @@ void main(
     out vertices MeshVert verts[128],
     out indices  uint3    tris[128])
 {
-    uint tab0      = ud[2].x;
-    uint tab1      = ud[2].y;
-    uint tab2      = ud[2].z;
-    uint packedCmd = ud[3].y;
+    uint zr = groupId.y; // runtime zero: NVIDIA reads ud[] at a constant row stale (LarpCity #2811); DispatchMesh(x, 1, 1)
+    uint tab0      = ud[2 + zr].x;
+    uint tab1      = ud[2 + zr].y;
+    uint tab2      = ud[2 + zr].z;
+    uint packedCmd = ud[3 + zr].y;
 
     uint gid       = groupId.x;
     uint packShift = packedCmd >> 29;

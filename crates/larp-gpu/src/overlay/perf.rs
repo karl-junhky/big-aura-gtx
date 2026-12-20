@@ -609,6 +609,26 @@ mod sampler {
         span(COLUMNS.saturating_sub(text.chars().count() as u16), text, tone)
     }
 
+    /// The PC's local date and time, to the second: `2026-12-12 18:25:02`.
+    fn local_now() -> String {
+        let mut t = windows_sys::Win32::Foundation::SYSTEMTIME {
+            wYear: 0,
+            wMonth: 0,
+            wDayOfWeek: 0,
+            wDay: 0,
+            wHour: 0,
+            wMinute: 0,
+            wSecond: 0,
+            wMilliseconds: 0,
+        };
+        // SAFETY: fills the struct it is given.
+        unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+        )
+    }
+
     /// A row of a label at the left and its value at the right.
     fn line(label: &str, value: impl Into<String>, tone: Tone) -> Row {
         Row {
@@ -627,6 +647,27 @@ mod sampler {
 
     fn gb(bytes: u64) -> f64 {
         bytes as f64 / f64::from(1u32 << 30)
+    }
+
+    /// The video card's model for the row above `VRAM`, read once: the
+    /// vendor's name dropped ("GeForce GTX 1660 SUPER") and cut to what
+    /// fits beside the label.
+    fn card_name() -> Option<String> {
+        static NAME: OnceLock<Option<String>> = OnceLock::new();
+        NAME.get_or_init(|| crate::host::host().and_then(|h| h.adapter_name()).map(|n| short_card_name(&n)))
+            .clone()
+    }
+
+    fn short_card_name(name: &str) -> String {
+        let mut name = name.trim();
+        for vendor in ["NVIDIA ", "AMD ", "Intel(R) ", "Intel "] {
+            if let Some(rest) = name.strip_prefix(vendor) {
+                name = rest.trim_start();
+                break;
+            }
+        }
+        // "card" and a space before it.
+        name.chars().take(usize::from(COLUMNS) - 5).collect()
     }
 
     fn vram_rows(used: u64, target: Option<u64>, budget: u64) -> [Row; 2] {
@@ -764,6 +805,9 @@ mod sampler {
                 head.push(span(3, "fps", Tone::Dim));
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
+            // The PC's date and time, to see when a moment was (a hitch, a
+            // screenshot) against the log's lines, which carry the same clock.
+            rows.push(line("Hora", local_now(), Tone::Value));
             if let Some([rw, rh, ow, oh]) = crate::dlss::dispatch_sizes() {
                 rows.push(line("Render", format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
             }
@@ -838,6 +882,9 @@ mod sampler {
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
             rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+            if let Some(name) = card_name() {
+                rows.push(line("card", name, Tone::Value));
+            }
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let target = crate::cardmem::figures().map(|f| f.target());
                 rows.extend(vram_rows(g[0][1], target, g[0][0]));

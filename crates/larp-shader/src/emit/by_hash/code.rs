@@ -1702,6 +1702,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x041D_0506,
         ],
     },
+    // AURA had the same words from clancy-larp e914137 (ka1qux, larp #2998), GPL-3.0.
     // geektechniquestudios (larpcity/larp #2998), via rinsrevenge (VODKA #404).
     // CS_GenerateRayCoords (022eb4531da1421b), the atmospheric fog's classifier (issue #271,
     // larp #2998): rectangular patches of the previous frame's sky while panning past a bright

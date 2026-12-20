@@ -8,6 +8,8 @@ use crate::askwhy::Who;
 use crate::shadow::Shadow;
 
 const PER_FRAME: u64 = 64 << 20;
+/// The bytes of windows given a card side in a frame (`LARP_WINDOW_CARD`).
+const WINDOW_PER_FRAME: u64 = 16 << 20;
 const UNTRACKED: u64 = 0;
 const SPILLED: u64 = 1;
 const INELIGIBLE: u64 = u64::MAX;
@@ -109,14 +111,26 @@ pub(crate) fn mover() {
 
     let headroom = super::placement_room();
     let mut room = headroom.min(PER_FRAME);
+    // Windows with a card side (`LARP_WINDOW_CARD`) have a cap of their own
+    // and are taken hottest first.
+    let mut window_room = WINDOW_PER_FRAME;
+    let mut candidates = candidates;
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.hot_frames()));
     let mut moved = 0;
     for copy in candidates {
-        if room == 0 {
-            break;
-        }
         let (start, len) = copy.span();
         let bytes = len.next_multiple_of(1 << 16);
-        if bytes > room {
+        let window_card = copy.window_card_candidate();
+        if window_card {
+            if bytes > window_room {
+                continue;
+            }
+        } else if copy.is_window() && crate::shadow::window_card_cap() != 0 {
+            // Not hot yet: its copy stays in the PC's memory.
+            continue;
+        } else if room == 0 {
+            break;
+        } else if bytes > room {
             #[cfg(feature = "diagnostics")]
             if let Some(p) = &mut pass {
                 p.too_large(bytes, headroom, moved);
@@ -136,7 +150,11 @@ pub(crate) fn mover() {
             p.attempted(placed);
         }
         if placed {
-            room -= bytes;
+            if window_card {
+                window_room -= bytes;
+            } else {
+                room -= bytes;
+            }
             moved += bytes;
         }
     }

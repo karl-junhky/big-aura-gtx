@@ -184,11 +184,30 @@ impl<'a> Lower<'a> {
             .m
             .terminate(leaf_block, Term::CondBr(is_triangle, triangle_block, join));
         self.cur = box_block;
-        let boxes = self.bvh_boxes(at, kind, &ray, sort);
+        let miss = crate::soft_rt_miss();
+        // A program whose walks answer a hit (`by_hash::OCCLUDED_WALKS`): a box's one child is
+        // a triangle node at its own address, and that triangle is hit, so the walk ends on it.
+        let hit = miss && crate::emit::by_hash::current_lowering().occluded_walks;
+        let boxes = if hit {
+            let not_kind = self.s.m.i32(!7u32);
+            let child = self.s.m.bin(self.cur, Bin::And, pointer, not_kind);
+            let none = self.s.m.i32(bvh::NONE);
+            [child, none, none, none]
+        } else if miss {
+            [bvh::NONE; 4].map(|w| self.s.m.i32(w))
+        } else {
+            self.bvh_boxes(at, kind, &ray, sort)
+        };
         let box_end = self.cur;
         self.s.m.terminate(box_end, Term::Br(join));
         self.cur = triangle_block;
-        let triangle = self.bvh_triangle(at, kind, &ray);
+        let triangle = if hit {
+            bvh::HIT.map(|f| self.s.m.i32(f.to_bits()))
+        } else if miss {
+            bvh::MISS.map(|f| self.s.m.i32(f.to_bits()))
+        } else {
+            self.bvh_triangle(at, kind, &ray)
+        };
         let triangle_end = self.cur;
         self.s.m.terminate(triangle_end, Term::Br(join));
         self.cur = join;

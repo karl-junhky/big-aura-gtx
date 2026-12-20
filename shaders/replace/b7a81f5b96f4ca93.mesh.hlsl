@@ -96,11 +96,12 @@ void main(
     out vertices VertexOut verts[128],
     out indices uint3 tris[128])
 {
-    const uint tab0         = ud[2].x;
-    const uint tab1         = ud[2].y;
-    const uint tab2         = ud[2].z;
-    const uint meshletParam = ud[3].y;
-    const uint drawConstOff = ud[3].z;
+    uint zr = groupId.y; // runtime zero: NVIDIA reads ud[] at a constant row stale (LarpCity #2811); DispatchMesh(x, 1, 1)
+    const uint tab0         = ud[2 + zr].x;
+    const uint tab1         = ud[2 + zr].y;
+    const uint tab2         = ud[2 + zr].z;
+    const uint meshletParam = ud[3 + zr].y;
+    const uint drawConstOff = ud[3 + zr].z;
     const uint gid          = groupId.x;
 
     uint meshletBase;

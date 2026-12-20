@@ -34,14 +34,40 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap,
 };
 
-/// The bytes of a heap.
+/// Default bytes of a slab heap.
 const HEAP: u64 = 16 << 20;
-/// The largest copy placed: one heap holds 16 of them at least.
+/// Smaller tight-budget slab slack when `LARP_COPY_SLAB_MB` < 16 MiB.
+const TIGHT_SLACK: u64 = 16 << 20;
+/// The largest copy placed: one heap holds 16 of them at least (or 2 at 2 MiB).
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
+
+/// Optional override for slab heap size (`LARP_COPY_SLAB_MB`, 2..=16 MiB; default 16 MiB).
+fn slab_heap_bytes() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let mb = *MB.get_or_init(|| {
+        let asked = std::env::var("LARP_COPY_SLAB_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb > 0);
+        match asked {
+            Some(mb) => {
+                let clamped = mb.clamp(2, 16);
+                tracing::info!(
+                    copy_slab_mb = clamped,
+                    asked_mb = mb,
+                    "LARP_COPY_SLAB_MB: configuring copy slab heap size"
+                );
+                clamped
+            }
+            None => HEAP >> 20,
+        }
+    });
+    mb << 20
+}
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -60,11 +86,12 @@ static COUNTS: Counts = Counts {
 /// and the heap's turn as the one placed in are over.
 struct Book {
     counts: &'static Counts,
+    heap_bytes: u64,
 }
 
 impl Drop for Book {
     fn drop(&mut self) {
-        self.counts.kept.fetch_sub(HEAP, Relaxed);
+        self.counts.kept.fetch_sub(self.heap_bytes, Relaxed);
     }
 }
 
@@ -81,23 +108,32 @@ impl Drop for Placed {
     }
 }
 
-/// Where in a heap whose next free offset is `next` a buffer of `size`
-/// bytes goes (the offset, and the next free one after it); `None` if it
-/// does not fit.
-fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
+/// Where in a heap of `heap_bytes` whose next free offset is `next` a buffer
+/// of `size` bytes goes (the offset, and the next free one after it); `None`
+/// if it does not fit.
+fn fit_in(next: u64, size: u64, heap_bytes: u64) -> Option<(u64, u64)> {
     let at = next.checked_next_multiple_of(ALIGN)?;
     let end = at.checked_add(size.checked_next_multiple_of(ALIGN)?)?;
-    (end <= HEAP).then_some((at, end))
+    (end <= heap_bytes).then_some((at, end))
 }
 
-/// Whether one more heap may be made for a copy of `size` bytes, with
-/// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64) -> bool {
-    kept.saturating_add(HEAP)
-        <= live
-            .saturating_add(size)
-            .saturating_mul(2)
-            .saturating_add(SLACK)
+#[cfg(test)]
+fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
+    fit_in(next, size, HEAP)
+}
+
+/// Whether one more heap of `heap_bytes` may be made for a copy of `size` bytes,
+/// with `live` bytes of copies alive and `kept` bytes of heaps kept. When `tight`
+/// (smaller `LARP_COPY_SLAB_MB` slabs), cap overhead at `1.25x live + 16 MiB`
+/// instead of `2x live + 64 MiB` so dead slab holes cannot accumulate.
+fn may_grow_in(live: u64, kept: u64, size: u64, heap_bytes: u64, tight: bool) -> bool {
+    let target = live.saturating_add(size);
+    let cap = if tight {
+        target.saturating_add(target / 4).saturating_add(TIGHT_SLACK)
+    } else {
+        target.saturating_mul(2).saturating_add(SLACK)
+    };
+    kept.saturating_add(heap_bytes) <= cap
 }
 
 /// The heap placed in now, and its next free offset.
@@ -124,13 +160,17 @@ struct Placing<H> {
 impl<H: Clone> Slabs<H> {
     #[cfg(test)]
     fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        self.place_with_gone(size, make).placed
+        self.place_with_gone_in(size, HEAP, make).placed
     }
 
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; `None`
     /// for a copy to commit on its own.
-    fn place_with_gone(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
+    fn place_with_gone(&mut self, size: u64, heap_bytes: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
+        self.place_with_gone_in(size, heap_bytes, make)
+    }
+
+    fn place_with_gone_in(&mut self, size: u64, heap_bytes: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
         let mut out = Placing { placed: None, gone: None };
         if size == 0 || size > LARGEST {
             return out;
@@ -138,7 +178,8 @@ impl<H: Clone> Slabs<H> {
         let bytes = size.next_multiple_of(ALIGN);
         let counts = self.counts;
         if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes)
+            && n.book.heap_bytes == heap_bytes
+            && let Some((at, end)) = fit_in(n.next, bytes, heap_bytes)
         {
             n.next = end;
             counts.live.fetch_add(bytes, Relaxed);
@@ -152,13 +193,14 @@ impl<H: Clone> Slabs<H> {
         // Release the book before checking the budget. The last placed
         // copy, if any, still keeps its share of the accounting alive.
         out.gone = self.now.take().map(|n| n.heap);
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        let tight = heap_bytes < HEAP;
+        if !may_grow_in(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, heap_bytes, tight) {
             return out;
         }
-        let Some((at, end)) = fit(0, bytes) else { return out };
+        let Some((at, end)) = fit_in(0, bytes, heap_bytes) else { return out };
         let Some(heap) = make() else { return out };
-        counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts });
+        counts.kept.fetch_add(heap_bytes, Relaxed);
+        let book = Arc::new(Book { counts, heap_bytes });
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
@@ -192,19 +234,31 @@ fn enabled() -> bool {
 
 /// A fresh range for an owned copy, or None to commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    place_owned(&SLABS, size, enabled(), || make(false))
+    let heap_bytes = slab_heap_bytes();
+    place_owned_in(&SLABS, size, enabled(), heap_bytes, || make(false, heap_bytes))
 }
 
+#[cfg(test)]
 fn place_owned<H: Clone>(
     slabs: &Mutex<Slabs<H>>,
     size: u64,
     enabled: bool,
     make: impl FnOnce() -> Option<H>,
 ) -> Option<(H, u64, Placed)> {
+    place_owned_in(slabs, size, enabled, HEAP, make)
+}
+
+fn place_owned_in<H: Clone>(
+    slabs: &Mutex<Slabs<H>>,
+    size: u64,
+    enabled: bool,
+    heap_bytes: u64,
+    make: impl FnOnce() -> Option<H>,
+) -> Option<(H, u64, Placed)> {
     if !enabled {
         return None;
     }
-    let out = slabs.lock().unwrap_or_else(|e| e.into_inner()).place_with_gone(size, make);
+    let out = slabs.lock().unwrap_or_else(|e| e.into_inner()).place_with_gone(size, heap_bytes, make);
     drop(out.gone);
     out.placed
 }
@@ -218,7 +272,8 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::
         return None;
     }
     let (heap, offset, placed) = if shared {
-        place_owned(&SHARED, size, true, || make(true))?
+        let heap_bytes = slab_heap_bytes();
+        place_owned_in(&SHARED, size, true, heap_bytes, || make(true, heap_bytes))?
     } else {
         place(size)?
     };
@@ -246,11 +301,11 @@ fn properties(shared: bool) -> D3D12_HEAP_PROPERTIES {
     }
 }
 
-fn make(shared: bool) -> Option<ID3D12Heap> {
+fn make(shared: bool, heap_bytes: u64) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let counts = if shared { &SHARED_COUNTS } else { &COUNTS };
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: heap_bytes,
         Properties: properties(shared),
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -269,8 +324,9 @@ fn make(shared: bool) -> Option<ID3D12Heap> {
     crate::host::name(&heap, || if shared { "shared buffer copies".to_owned() } else { "GPU buffer copies".to_owned() });
     tracing::debug!(
         shared,
+        slab_mb = heap_bytes >> 20,
         live_mb = counts.live.load(Relaxed) >> 20,
-        kept_mb = (counts.kept.load(Relaxed) + HEAP) >> 20,
+        kept_mb = (counts.kept.load(Relaxed) + heap_bytes) >> 20,
         "host copies: a heap made for buffer copies"
     );
     Some(heap)
@@ -467,5 +523,36 @@ mod tests {
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
         );
+    }
+
+    /// Smaller 2 MiB slabs tighten kept heap overhead to 1.25x live + 16 MiB.
+    #[test]
+    fn small_tight_slabs_bound_pinned_overhang() {
+        let heap = 2 << 20;
+        let c = counts();
+        let mut slabs = Slabs::<u32> { counts: c, now: None };
+        let mut forever = Vec::new();
+        let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
+        let mut most = 0u64;
+        for n in 0..40_000u32 {
+            alive.remove(&n);
+            if let Some((_, _, p)) = slabs.place_with_gone_in(ALIGN, heap, || Some(n)).placed {
+                if n % 11 == 0 {
+                    forever.push(p);
+                } else {
+                    alive.entry(n + 64).or_default().push(p);
+                }
+            }
+            let (live, kept) = (c.live.load(Relaxed), c.kept.load(Relaxed));
+            most = most.max(live);
+            assert!(
+                kept <= most + most / 4 + TIGHT_SLACK + heap,
+                "kept {kept} most alive {most} at {n}"
+            );
+        }
+        drop(alive);
+        let kept = c.kept.load(Relaxed);
+        assert!(kept <= most + most / 4 + TIGHT_SLACK + heap, "kept {kept} most {most}");
+        assert!(kept < 2 * HEAP, "expected tight 2 MiB slabs well below 32 MiB, got {kept}");
     }
 }

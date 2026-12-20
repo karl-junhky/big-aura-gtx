@@ -43,6 +43,9 @@ pub fn initial(base: &Path) -> Config {
         .filter(|dir| !dir.as_os_str().is_empty())
         .flat_map(|dir| {
             [
+                // AURA: the core is aura.exe; the others are still taken without it.
+                dir.join("aura.exe"),
+                dir.join("bin").join("aura.exe"),
                 dir.join("vodka.exe"),
                 dir.join("bin").join("vodka.exe"),
                 dir.join("larp.exe"),

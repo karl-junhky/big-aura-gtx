@@ -119,6 +119,34 @@ pub fn sources() -> &'static [&'static str] {
     ]
 }
 
+/// `LARP_SOFT_RT=1` (GPUs below DXR tier 1.1, e.g. GTX 16xx; from AURA): ray tracing in
+/// software. The title's walks are kept as translated, and replacements that trace host
+/// structures are not used. Read once.
+pub fn soft_rt() -> bool {
+    static SOFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SOFT.get_or_init(|| {
+        std::env::var("LARP_SOFT_RT").is_ok_and(|v| {
+            let v = v.trim();
+            !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off") && !v.eq_ignore_ascii_case("false")
+        })
+    })
+}
+
+/// `LARP_SOFT_RT_MISS=1`: every node test of a walk answers a miss, so every ray of the
+/// title's walks leaves the scene unblocked. Without host ray tracing nothing builds the
+/// title's structures, and a walk over their memory gives noise (white specks over sunlit
+/// ground, light through walls). With [`soft_rt`] every ray-traced program runs so (its
+/// cost stays: about 17 fps against 27 on a GTX 1660); without it, the "light" mode, the
+/// programs translated with host queries are dropped as the layer does with no host ray
+/// tracing, and only the few that keep their walks run, answering a miss. Read once.
+pub fn soft_rt_miss() -> bool {
+    static MISS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MISS.get_or_init(|| {
+        std::env::var("LARP_SOFT_RT_MISS")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with. The screen effect options
 /// (`LARP_DEPTH_OF_FIELD`, `LARP_VIGNETTE`, `LARP_DARK_EDGES` and their `F10`
@@ -128,6 +156,9 @@ pub fn sources() -> &'static [&'static str] {
 /// [`emit::shader_opt`] mask directly, so `LARP_AMD_FAST_FP` changes their
 /// keys only through that mask.
 pub const SWITCHES: &[&str] = &[
+    "LARP_SOFT_RT",
+    "LARP_SOFT_RT_MISS",
+    "LARP_SOFT_RT_SUN_GI",
     "LARP_ABI_WIDE_LOADS",
     "LARP_ADA_FEEDBACK",
     "LARP_BINDLESS_WIDE",
@@ -142,6 +173,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_EXEC_EDGES",
     "LARP_F16_NATIVE",
     "LARP_FORWARD_RAW_LANES",
+    "LARP_FP16_FULL",
     "LARP_GFX_REG_OPT",
     "LARP_HALF_INDEX",
     "LARP_HEAP_FIRST_LANE",
@@ -160,6 +192,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MATERIAL_READS",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_MESH_EXACT",
+    "LARP_MESH_FOLD",
     "LARP_MESH_THREAD_BOUNDS",
     "LARP_NEXTGEN_CODEGEN",
     "LARP_NO_LIVE_QUADS",

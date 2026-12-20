@@ -1379,7 +1379,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let shaders = dir.path().join("shader-replace");
         fs::create_dir(&shaders).unwrap();
-        let retired = ["adc5c689b0552cc2.mesh.dxil", "adc5c689b0552cc2.mesh.views", "adc5c689b0552cc2.mesh.interface"];
+        let retired = ["f841ad74ec6e7367.mesh.dxil", "f841ad74ec6e7367.mesh.views", "f841ad74ec6e7367.mesh.interface"];
         let custom = ["notes.txt", "custom.dxil", "0123456789abcdef.pixel.dxil.bak", "not-a-valid-hash.pixel.dxil"];
         for name in retired.into_iter().chain(custom) {
             fs::write(shaders.join(name), b"old").unwrap();

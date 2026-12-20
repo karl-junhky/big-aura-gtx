@@ -396,6 +396,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
+            // its own line in the LARP_CARD_TIMES report, as the DLSS upscale has
+            crate::cardzones::own(list, "layer: FSR upscale");
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             result = Some(context.record(title.reset != 0, |handle, reset| {
                 d.reset = u8::from(reset);

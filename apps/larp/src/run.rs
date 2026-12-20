@@ -6,6 +6,8 @@ use crate::{Console, Unimplemented};
 
 #[path = "gi_ultra.rs"]
 mod gi_ultra;
+#[path = "shadow_far.rs"]
+mod shadow_far;
 
 pub fn run(
     exe: &Path,
@@ -42,6 +44,39 @@ pub fn run(
             tracing::info!("reflections: restored finite Ultra GI ranges in the prepared image");
         } else {
             tracing::warn!("reflections: unrecognized GI table, leaving ranges unchanged");
+        }
+        if let Ok(value) = std::env::var("LARP_SHADOW_FAR") {
+            match shadow_far::wanted(&value) {
+                Some((factor, constant)) => {
+                    // The constant's bytes are checked as the code's are.
+                    let held = prepared.info.rva_to_file_offset(constant).is_some_and(|at| {
+                        prepared.bytes.get(at as usize..at as usize + 4) == Some(&factor.to_le_bytes()[..])
+                    });
+                    let site = prepared.info.rva_to_file_offset(shadow_far::SITE).map(|at| at as usize);
+                    let site = site.and_then(|at| prepared.bytes.get_mut(at..at + shadow_far::LEN));
+                    if held && site.is_some_and(|site| shadow_far::point(site, constant)) {
+                        tracing::info!("shadows: the sun's last cascade reaches {factor} times as far");
+                        if let Ok(value) = std::env::var("LARP_SHADOW_NEAR") {
+                            let done = shadow_far::near_wanted(&value).is_some_and(|(cap, constant)| {
+                                let held = prepared.info.rva_to_file_offset(constant).is_some_and(|at| {
+                                    prepared.bytes.get(at as usize..at as usize + 4) == Some(&cap.to_le_bytes()[..])
+                                });
+                                let at = prepared.info.rva_to_file_offset(shadow_far::WHOLE).map(|at| at as usize);
+                                let whole = at.and_then(|at| prepared.bytes.get_mut(at..at + shadow_far::WHOLE_LEN));
+                                held && whole.is_some_and(|whole| shadow_far::near(whole, constant))
+                            });
+                            if done {
+                                tracing::info!("shadows: the sun's near cascades reach farther, share {value}");
+                            } else {
+                                tracing::warn!("shadows: LARP_SHADOW_NEAR={value:?} not applied (0.9, 0.85 or 0.8)");
+                            }
+                        }
+                    } else {
+                        tracing::warn!("shadows: unrecognized cascade code, leaving the distance unchanged");
+                    }
+                }
+                None => tracing::warn!("shadows: LARP_SHADOW_FAR={value:?} is not 1.75, 2 or 3"),
+            }
         }
     }
     let images = cfg.cache_subdir("images")?;
@@ -310,6 +345,7 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::population(&hash, image.base());
@@ -381,6 +417,9 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
             console_prebuild = original.unwrap_or(0);
         }
         tracing::debug!("hook: {symbol} (host ray tracing)");
+    }
+    if larp_shader::soft_rt() {
+        tracing::warn!("LARP_SOFT_RT: ray tracing in software: the walks are emulated, no structures are built");
     }
     bvh::now_hooked(console_prebuild);
     Ok(())

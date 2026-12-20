@@ -144,7 +144,7 @@ fn prepare(caller: Caller) {
     // calls. A racing submit can leave the next pass to the active caller.
     static HISTORY: OnceLock<Mutex<Refusals>> = OnceLock::new();
     let Ok(mut history) = HISTORY.get_or_init(Default::default).try_lock() else { return };
-    let limits = Limits::for_pass(caller, sparse.pressure);
+    let limits = if paced() { Limits::paced(caller) } else { Limits::for_pass(caller, sparse.pressure) };
     let placed = history.place_limited(order, &sparse, crate::frame::current(), limits, |source| {
         let Some(old) = source.made() else {
             return Ok(Attempt::Skip);
@@ -349,6 +349,15 @@ impl Limits {
         }
     }
 
+    /// [`super::paced`]: the same small slice whatever the pressure.
+    fn paced(caller: Caller) -> Self {
+        Self {
+            max_textures: COMPACT_PACED_TEXTURES,
+            max_bytes: COMPACT_PACED_BYTES,
+            ..Self::for_pass(caller, Pressure::default())
+        }
+    }
+
     fn for_pass(caller: Caller, pressure: Pressure) -> Self {
         let under_pressure = pressure.over_target || pressure.at_budget || pressure.level > 0;
         let (max_textures, max_bytes) = if under_pressure {
@@ -545,6 +554,7 @@ fn publish_ready(ready: &Mutex<Vec<Placement>>, lock: &RwLock<Option<Mips>>) -> 
     drop(guard);
     COMPACTED[0].fetch_add(moved, Relaxed);
     COMPACTED[1].fetch_add(bytes, Relaxed);
+    MOVED_NOW.fetch_add(moved, Relaxed);
     #[cfg(feature = "replay")]
     if let Some(start) = start {
         tracing::info!(

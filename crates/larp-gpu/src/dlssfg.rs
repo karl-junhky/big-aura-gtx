@@ -704,6 +704,13 @@ fn guide_transitions(
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    // The scene's grid stands about the camera (`crate::rtproxy`), read here on the thread
+    // that can read it.
+    if crate::ambient::chosen()
+        && let Some(camera) = CAMERA_SOURCE.get().and_then(|read| read())
+    {
+        crate::rtproxy::note_camera(camera.matrix);
+    }
     if !wants_inputs() {
         return;
     }

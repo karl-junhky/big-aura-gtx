@@ -96,7 +96,7 @@ RawBuf open_raw(uint tab, uint off)
     uint sh  = (slot < 0) ? (asuint(slot) << 4)
                           : t_shifts.Load(min(asuint(slot), SHIFT_MAX_SLOT) << 2);
     RawBuf r;
-    r.buf  = ResourceDescriptorHeap[idx];
+    r.buf  = ResourceDescriptorHeap[min(idx, NULL_VIEW_SLOT)];
     r.base = sh;
     return r;
 }
@@ -107,7 +107,7 @@ RawBuf open_cbv(uint tab, uint off)
     uint idx = (slot < 0) ? HEAP_VIEW_SLOT : asuint(slot);
     uint sh  = (slot < 0) ? (asuint(slot) << 4) : 0u;
     RawBuf r;
-    r.buf  = ResourceDescriptorHeap[idx];
+    r.buf  = ResourceDescriptorHeap[min(idx, NULL_VIEW_SLOT)];
     r.base = sh;
     return r;
 }
@@ -436,7 +436,7 @@ float3 eval_wind_field(
                     float  vWeight  = asfloat(vHdr.x);
                     float  vMipScl  = asfloat(vHdr.y);
                     uint   normMode = vHdr.z;
-                    uint   vTexSlot = vHdr.w & 0x07ffffffu;
+                    uint   vTexSlot = min(vHdr.w & 0x07ffffffu, TITLE_VIEW_LIMIT);
 
                     float3 rel = samplePos - vOrig;
                     float2 vUV = float2(rel.x * vInvXY.x, mad(-rel.y, vInvXY.y, 1.0f));
@@ -802,6 +802,79 @@ void blend_bone_matrix(
 }
 #endif
 
+// Resolves one meshlet slot to (instSlot, subMeshlet). Shared by the vertex and the triangle side
+// of a packed group so both sides see the same meshlet for the same slot.
+// totalPacked is only written on the indirect-list path of a packed draw (as before).
+void resolve_meshlet(
+    uint slot, uint packedCmd, uint tabA, uint packShift, uint meshletCount,
+    inout uint totalPacked, out uint instSlot, out uint subMeshlet, out bool valid)
+{
+    valid = true;
+#if !FOLIAGE_SKINNED
+    int indirectEntry = -1;
+    if ((packedCmd & 0x10000000u) != 0u)
+    {
+        uint typedSlot = 0u;
+        uint typedIdx  = 0u;
+        bool validTyped = true;
+
+        if ((packedCmd & 0x08000000u) != 0u)
+        {
+            RawBuf listBuf = open_raw(tabA, 2752u);
+            uint listWord  = listBuf.buf.Load(safe_addr(listBuf.base, (packedCmd << 2) & 0x1ffffffcu));
+            uint clampSlot = slot;
+            if (packShift != 0u)
+            {
+                totalPacked = listWord >> 15;
+                clampSlot   = min(totalPacked - 1u, slot);
+            }
+            uint baseIdx = listWord & 32767u;
+            if (baseIdx == 32767u)
+            {
+                validTyped = false;
+            }
+            else
+            {
+                RawBuf globalCfg = open_raw(tabA, 1600u);
+                typedSlot = min(globalCfg.buf.Load(globalCfg.base + 2040u) & 0x07ffffffu, TITLE_VIEW_LIMIT);
+                typedIdx  = (baseIdx << 4) + clampSlot;
+            }
+        }
+        else
+        {
+            typedSlot = min(packedCmd & 1023u, TITLE_VIEW_LIMIT);
+            typedIdx  = ((packedCmd >> 6) & 0x1ffff0u) + slot;
+        }
+
+        if (validTyped)
+        {
+            Buffer<float4> typedBuf = ResourceDescriptorHeap[typedSlot];
+            indirectEntry = asint(typedBuf.Load(min(typedIdx, 134217727u)).x);
+        }
+    }
+
+    if (indirectEntry >= 0)
+    {
+        subMeshlet = asuint(indirectEntry) & 65535u;
+        instSlot   = asuint(indirectEntry) >> 16;
+    }
+    else
+    {
+        instSlot   = slot / meshletCount;
+        subMeshlet = slot % meshletCount;
+    }
+#else
+    instSlot   = slot / meshletCount;
+    subMeshlet = slot % meshletCount;
+    if (((packedCmd & 0x08000000u) != 0u) && (packShift != 0u))
+    {
+        RawBuf listBuf = open_raw(tabA, 2752u);
+        uint listWord  = listBuf.buf.Load(safe_addr(listBuf.base, (packedCmd << 2) & 0x1ffffffcu));
+        totalPacked = listWord >> 15;
+    }
+#endif
+}
+
 [numthreads(128, 1, 1)]
 [outputtopology("triangle")]
 void main(
@@ -810,12 +883,16 @@ void main(
     out vertices MeshVert verts[128],
     out indices  uint3    tris[128])
 {
-    uint tabA      = ud[2].x;
-    uint tabB      = ud[2].y;
-    uint tabC      = ud[2].z;
-    uint packedCmd = ud[3].y;
+    // Runtime zero (NVIDIA driver bug, LarpCity #2811): ud[] rows must not be compile-time constant.
+    // The host always draws DispatchMesh(x, 1, 1), so SV_GroupID.y is 0.
+    uint zr = groupId.y;
+    uint tabA      = ud[2 + zr].x;
+    uint tabB      = ud[2 + zr].y;
+    uint tabC      = ud[2 + zr].z;
+    uint packedCmd = ud[3 + zr].y;
 
-    uint gid       = groupId.x;
+    // The translation masks the group id to 25 bits (DXIL %12 = SV_GroupID.x & 0x1ffffff).
+    uint gid       = groupId.x & 33554431u;
     uint packShift = packedCmd >> 29;
 
     RawBuf propBuf    = open_raw(tabB, 96u);
@@ -824,6 +901,12 @@ void main(
     uint meshletHdr0  = meshletBuf.buf.Load(meshletBuf.base);
     uint meshletCount = meshletHdr0 & 131071u;
 
+    // Meshlet addressing exactly as the translated program does it (see DXIL of adc5c689 / 89a62261):
+    //  - packWord (header + 12, which is also the descriptor word of meshlet 0) gives the divisors
+    //    packV / packP; subV = tid / packV and subP = tid / packP.
+    //  - ONE meshlet is resolved per lane, from slot baseMeshlet + subV. Its descriptor supplies the
+    //    vertex stream, the triangle list AND the strides (its own mV / mP). The triangle side does not
+    //    resolve a second meshlet from subP; subP only enters through the strides below.
     uint baseMeshlet = gid;
     uint meshletSlot = gid;
     uint subV = 0u;
@@ -841,72 +924,10 @@ void main(
     }
 
     uint totalPacked = 0u;
-    uint subMeshlet;
     uint instSlot;
-
-#if !FOLIAGE_SKINNED
-    int indirectEntry = -1;
-    if ((packedCmd & 0x10000000u) != 0u)
-    {
-        uint typedSlot = 0u;
-        uint typedIdx  = 0u;
-        bool validTyped = true;
-
-        if ((packedCmd & 0x08000000u) != 0u)
-        {
-            RawBuf listBuf = open_raw(tabA, 2752u);
-            uint listWord  = listBuf.buf.Load(safe_addr(listBuf.base, (packedCmd << 2) & 0x1ffffffcu));
-            uint clampSlot = meshletSlot;
-            if (packShift != 0u)
-            {
-                totalPacked = listWord >> 15;
-                clampSlot   = min(totalPacked - 1u, meshletSlot);
-            }
-            uint baseIdx = listWord & 32767u;
-            if (baseIdx == 32767u)
-            {
-                validTyped = false;
-            }
-            else
-            {
-                RawBuf globalCfg = open_raw(tabA, 1600u);
-                typedSlot = globalCfg.buf.Load(globalCfg.base + 2040u) & 0x07ffffffu;
-                typedIdx  = (baseIdx << 4) + clampSlot;
-            }
-        }
-        else
-        {
-            typedSlot = packedCmd & 1023u;
-            typedIdx  = ((packedCmd >> 6) & 0x1ffff0u) + meshletSlot;
-        }
-
-        if (validTyped)
-        {
-            Buffer<float4> typedBuf = ResourceDescriptorHeap[typedSlot];
-            indirectEntry = asint(typedBuf.Load(min(typedIdx, 134217727u)).x);
-        }
-    }
-
-    if (indirectEntry >= 0)
-    {
-        subMeshlet = asuint(indirectEntry) & 65535u;
-        instSlot   = asuint(indirectEntry) >> 16;
-    }
-    else
-    {
-        instSlot   = meshletSlot / meshletCount;
-        subMeshlet = meshletSlot % meshletCount;
-    }
-#else
-    instSlot   = meshletSlot / meshletCount;
-    subMeshlet = meshletSlot % meshletCount;
-    if (((packedCmd & 0x08000000u) != 0u) && (packShift != 0u))
-    {
-        RawBuf listBuf = open_raw(tabA, 2752u);
-        uint listWord  = listBuf.buf.Load(safe_addr(listBuf.base, (packedCmd << 2) & 0x1ffffffcu));
-        totalPacked = listWord >> 15;
-    }
-#endif
+    uint subMeshlet;
+    bool validV = true;
+    resolve_meshlet(meshletSlot, packedCmd, tabA, packShift, meshletCount, totalPacked, instSlot, subMeshlet, validV);
 
     uint  idxByteBase = meshletBuf.buf.Load(meshletBuf.base + 4u);
     uint2 mDesc       = meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (subMeshlet << 4)));
@@ -927,6 +948,7 @@ void main(
 
     if (packShift != 0u)
     {
+        // Translation: totals = packCount * (own meshlet counts); strides = own counts * sub index.
         uint packCount = min(baseMeshlet + (1u << packShift), totalPacked) - baseMeshlet;
         totalVerts   = packCount * mVertCount;
         totalPrims   = packCount * mPrimCount;
@@ -935,7 +957,8 @@ void main(
         primVertBase = subP * mVertCount;
     }
 
-    // Group-uniform mesh output counts (zero barrier when packShift == 0)
+    // Group-uniform mesh output counts. The translation reads them with WaveReadLaneFirst (lane 0);
+    // use thread 0 of the group so every thread (and wave size) agrees. Zero barrier when unpacked.
     uint outV = totalVerts;
     uint outP = totalPrims;
     if (packShift != 0u)
@@ -954,7 +977,8 @@ void main(
     if (invalid)
         return;
 
-    // Emit triangle indices immediately so primitive registers die before vertex/wind work
+    // Triangle indices (translation: per-lane word at primSectionBase + (localP + primListIdx) * 4,
+    // + primVertBase, rejected unless every index is below the group vertex count).
     if (tid < outP)
     {
         uint3 tri = uint3(0u, 0u, 0u);
@@ -1302,7 +1326,7 @@ void main(
                 {
                     uint tx = uint(canopyTile.x);
                     uint ty = uint(canopyTile.y);
-                    uint tileSlot = canopyBuf.buf.Load(safe_addr(canopyBuf.base, 8u + (((ty << 1) + tx) << 2))) & 0x07ffffffu;
+                    uint tileSlot = min(canopyBuf.buf.Load(safe_addr(canopyBuf.base, 8u + (((ty << 1) + tx) << 2))) & 0x07ffffffu, TITLE_VIEW_LIMIT);
                     Texture2D<float4> tileTex = ResourceDescriptorHeap[NonUniformResourceIndex(tileSlot)];
                     float2 tuv = float2(frac(canopyTile.x), 1.0f - frac(canopyTile.y));
                     canopyMask = tileTex.SampleLevel(samp65, tuv, 0.0f).y;

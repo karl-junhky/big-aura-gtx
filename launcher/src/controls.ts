@@ -29,10 +29,10 @@ export const pathFields: PathFieldMeta[] = [
   },
   {
     key: 'larpExe',
-    label: 'VODKA core',
-    shortLabel: 'VODKA core',
+    label: 'AURA core',
+    shortLabel: 'AURA core',
     ext: 'exe',
-    help: 'Path to the VODKA core',
+    help: 'Path to the AURA core',
   },
   {
     key: 'dataDir',
@@ -303,6 +303,31 @@ export const launchFields: LaunchFieldMeta[] = [
     unit: 'MB',
   },
   {
+    key: 'auraRayTracing',
+    label: 'Ray tracing (sem núcleos de RT)',
+    description: 'Leve: pula os passes de ray tracing que a GTX 16 não roda e faz os poucos que sobram "errarem" o raio. Tira os pontos brancos e o brilho estranho, com o FPS do VODKA. Completo: roda todo o ray tracing em software (luz mais certa, mas ~17 fps). Desligado: igual ao VODKA puro.',
+    control: 'segmented',
+    choices: [['light', 'Leve'], ['full', 'Completo'], ['off', 'Desligado']],
+  },
+  {
+    key: 'auraInteriorLight',
+    label: 'Luz de interiores sem RT',
+    description: 'Luz ambiente própria para dentro de casa. Sem ela, uma janela ao sol estoura a sala e fica uma névoa clara nos interiores.',
+    control: 'toggle',
+  },
+  {
+    key: 'auraAutoDetail',
+    label: 'Distância de detalhe automática',
+    description: 'A distância em que os objetos ganham detalhe acompanha o seu FPS: abaixa quando cai de 15 fps e sobe quando passa de 19 (entre 0.6 e 0.8). Segura o FPS em lugares pesados sem perder detalhe nos leves.',
+    control: 'toggle',
+  },
+  {
+    key: 'auraKeepSmall',
+    label: 'Proteger figurantes no streaming',
+    description: 'Quando o orçamento de streaming é reduzido, só as categorias grandes são cortadas; personagens e coisas pequenas (até 128 MB) ficam com o valor do jogo. Evita os personagens "de massinha" nas cutscenes.',
+    control: 'toggle',
+  },
+  {
     key: 'keptMipsMb',
     label: 'Texture cache',
     description: 'Keeps textures in video memory to reduce reloading. Leave blank for Auto.',
@@ -341,6 +366,7 @@ export const launchFields: LaunchFieldMeta[] = [
 ]
 
 export const settingsTabs: { id: SettingsTab; label: string }[] = [
+  { id: 'aura', label: 'AURA' },
   { id: 'graphics', label: 'Display' },
   { id: 'upscaling', label: 'Upscaling & Frame Gen' },
   { id: 'quality', label: 'Quality & World' },
@@ -551,6 +577,9 @@ export const advancedEngineFields: string[] = [
 ]
 
 export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition', 'viceCityPack']
+
+/** AURA tab: the tuning AURA adds for GTX 16 cards. */
+export const auraTabFields: string[] = ['auraRayTracing', 'auraInteriorLight', 'auraAutoDetail', 'auraKeepSmall']
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {

@@ -2435,8 +2435,22 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// Returned from kept once and gets one second chance before eviction.
+    chance: bool,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
+}
+
+fn keep_returns_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_MIP_KEEP_RETURNS").ok().is_none_or(|v| v.trim() != "0");
+        tracing::info!(
+            on,
+            "kept mip textures: returned textures get a second chance before eviction (LARP_MIP_KEEP_RETURNS=0 off)"
+        );
+        on
+    })
 }
 
 /// Every complete mip texture on the card by its name (module comment,
@@ -2510,6 +2524,7 @@ impl Store {
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            s.chance = keep_returns_enabled();
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -2533,7 +2548,7 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, chance: false, hashes });
         true
     }
 
@@ -2591,7 +2606,32 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
+        let returns_on = keep_returns_enabled();
         while free < asked {
+            if returns_on {
+                let most = self.kept.len();
+                let mut moved = 0;
+                while moved < most {
+                    let Some((&since, name)) = self.kept.first_key_value() else { break };
+                    let next = self.tick + 1;
+                    let spare = self.by_name.get_mut(name).is_some_and(|s| {
+                        if s.chance {
+                            s.chance = false;
+                            s.since = next;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if !spare {
+                        break;
+                    }
+                    let Some(name) = self.kept.remove(&since) else { break };
+                    self.tick = next;
+                    self.kept.insert(next, name);
+                    moved += 1;
+                }
+            }
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
         }
@@ -2749,6 +2789,16 @@ const COMPACT_MOST_TEXTURES: usize = 48;
 /// keeping per-frame copy & descriptor-remake bursts off the frame-time tail.
 const COMPACT_CALM_BYTES: u64 = 8 << 20;
 const COMPACT_CALM_TEXTURES: usize = 12;
+/// `LARP_COMPACT_PACE=1` ([`paced`]): the work of one look whatever the pressure. Past the target
+/// each look took [`COMPACT_MOST_TEXTURES`], and a card that is always past it (6 GB: 900 of 900
+/// samples) had bursts of up to 48 copies and as many views made again in single frames, all session
+/// long (29 GB moved in 75 minutes for about 100 MB of free space).
+const COMPACT_PACED_BYTES: u64 = 8 << 20;
+const COMPACT_PACED_TEXTURES: usize = 4;
+/// Paced: free space in the pools' heaps from which textures are moved together, and down to which,
+/// in heaps ([`crate::texheap::block`]).
+const PACED_FROM_BLOCKS: u64 = 8;
+const PACED_TO_BLOCKS: u64 = 4;
 /// Sparse heaps per allocator page, and what a heap holds at most to be one
 /// (thousandths of its size).
 const COMPACT_HEAPS: usize = 64;
@@ -2837,6 +2887,28 @@ struct SparseHeaps {
     pressure: Pressure,
 }
 
+/// `LARP_COMPACT_PACE=1` (off by default).
+fn paced() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_COMPACT_PACE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "texture heaps: compaction paced, at most {COMPACT_PACED_TEXTURES} textures a frame, from \
+                 {PACED_FROM_BLOCKS} heaps of free space down to {PACED_TO_BLOCKS} (LARP_COMPACT_PACE=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Paced: whether the pools' free space is worth moving textures for, `going`: moves are under way
+/// (they go on until [`PACED_TO_BLOCKS`]).
+fn paced_wanted(going: bool, pooled: u64, taken: u64, block: u64) -> bool {
+    let free = pooled.saturating_sub(taken);
+    block != 0 && free >= block * if going { PACED_TO_BLOCKS } else { PACED_FROM_BLOCKS }
+}
+
 fn movable_pools(pooled: u64, taken: u64, block: u64, destination_free: u64, over: bool) -> bool {
     destination_free != 0 && crate::texheap::compaction_wanted(pooled, taken, block, over)
 }
@@ -2863,6 +2935,14 @@ fn sparse_heaps() -> Option<SparseHeaps> {
     if ok == 0 || !movable_pools(pooled, taken, crate::texheap::block(), free, card_over) {
         return None;
     }
+    if paced() {
+        static GOING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let going = paced_wanted(GOING.load(Relaxed), pooled, taken, crate::texheap::block());
+        GOING.store(going, Relaxed);
+        if !going {
+            return None;
+        }
+    }
     let pressure = Pressure {
         level: crate::cardmem::pressure_level(),
         over_target: card_over,
@@ -2886,6 +2966,26 @@ fn compaction_pressure(figures: Option<(crate::cardmem::Figures, u64)>, always: 
 /// moves refused for room.
 pub(crate) fn compacted() -> [u64; 4] {
     std::array::from_fn(|i| COMPACTED[i].load(Relaxed))
+}
+
+/// Textures moved since the last presented frame; then, since the last [`moved_bursts`], frames
+/// with any moved and the most in one.
+static MOVED_NOW: AtomicU64 = AtomicU64::new(0);
+static MOVED_FRAMES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The textures moved in the frame just presented (once a frame, for the hitch line).
+pub(crate) fn moved_in_frame() -> u64 {
+    let n = MOVED_NOW.swap(0, Relaxed);
+    if n != 0 {
+        MOVED_FRAMES[0].fetch_add(1, Relaxed);
+        MOVED_FRAMES[1].fetch_max(n, Relaxed);
+    }
+    n
+}
+
+/// Frames that moved textures and the most moved in one, since the last call (the summary line).
+pub(crate) fn moved_bursts() -> [u64; 2] {
+    std::array::from_fn(|i| MOVED_FRAMES[i].swap(0, Relaxed))
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
@@ -4357,6 +4457,18 @@ mod kept_limit_tests {
         assert_eq!(compaction_pressure(Some((f, threshold)), true), Some(false));
         let busy = Figures { used: 13 << 30, ..f };
         assert_eq!(compaction_pressure(Some((busy, threshold)), false), Some(false));
+    }
+
+    #[test]
+    fn paced_moves_start_late_and_go_on_until_the_free_space_is_low() {
+        use super::paced_wanted;
+        const B: u64 = 16 << 20;
+        assert!(!paced_wanted(false, 50 * B, 43 * B, B));
+        assert!(paced_wanted(false, 50 * B, 42 * B, B));
+        assert!(paced_wanted(true, 50 * B, 46 * B, B));
+        assert!(!paced_wanted(true, 50 * B, 47 * B, B));
+        assert!(!paced_wanted(true, 40 * B, 50 * B, B));
+        assert!(!paced_wanted(true, 50 * B, 0, 0));
     }
 
     #[test]
