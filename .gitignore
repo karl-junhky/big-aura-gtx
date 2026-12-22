@@ -14,3 +14,4 @@ engine/*.log
 presets/*.bak
 *.log
 *.err
+profiles/
